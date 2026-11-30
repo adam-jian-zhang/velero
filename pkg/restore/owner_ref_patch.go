@@ -227,6 +227,10 @@ func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(stri
 // minimum delay, but never extends the shared stage deadline. Forbidden is
 // permanent: ownership flags are never weakened in response to an API error.
 func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.OwnerPatchRequest, warnings *results.Result, versions ownerRefServedVersions) error {
+	isNamespace := req.Group == "" && req.Kind == "Namespace"
+	if isNamespace && req.RestoredUID == "" {
+		return fmt.Errorf("missing created UID for namespace %s ownerReference relinking", req.Name)
+	}
 	seenWarnings := make(map[string]bool)
 	warn := func(message string) {
 		if !seenWarnings[message] {
@@ -262,6 +266,9 @@ func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.Own
 		lastErr = c.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: req.Name}, obj)
 		if lastErr == nil {
 			if obj.GetUID() != req.RestoredUID {
+				if isNamespace {
+					return fmt.Errorf("refusing to relink replacement namespace %s: originally created UID %s, current UID %s", req.Name, req.RestoredUID, obj.GetUID())
+				}
 				warn(fmt.Sprintf("relinking replacement child: originally created UID %s, current UID %s", req.RestoredUID, obj.GetUID()))
 			}
 			refs := mergeOwnerReferences(obj.GetOwnerReferences(), req.OwnerReferences, warn, versions)

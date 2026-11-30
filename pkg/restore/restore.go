@@ -1028,7 +1028,7 @@ func (ctx *restoreContext) processSelectedResource(
 				}
 
 				ns := getNamespace(logger, nsPath, targetNS)
-				_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(
+				_, nsCreated, liveNS, err := kube.EnsureNamespaceExistsAndIsReadyWithResult(
 					go_context.Background(),
 					ns,
 					ctx.namespaceClient,
@@ -1049,8 +1049,12 @@ func (ctx *restoreContext) processSelectedResource(
 					}
 					ctx.restoredItems[itemKey] = restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: ns.Name}
 				}
-				if err := ctx.registerOwnerRefNamespace(nsPath, ns, nsCreated); err != nil {
-					warnings.Add("", err)
+				if err := ctx.registerOwnerRefNamespace(nsPath, ns, liveNS, nsCreated); err != nil {
+					if nsCreated && ctx.ownerRefRelink != nil && ctx.ownerRefRelink.Scope.IsInScope(corev1api.SchemeGroupVersion.WithKind("Namespace")) {
+						errs.Add("", err)
+					} else {
+						warnings.Add("", err)
+					}
 				}
 
 				// Keep track of namespaces that we know exist so we don't
@@ -1463,7 +1467,7 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		}
 
 		nsToEnsure := getNamespace(restoreLogger, nsPath, namespace)
-		_, nsCreated, err := kube.EnsureNamespaceExistsAndIsReady(go_context.Background(), nsToEnsure, ctx.namespaceClient, ctx.resourceTerminatingTimeout, ctx.resourceDeletionStatusTracker)
+		_, nsCreated, liveNS, err := kube.EnsureNamespaceExistsAndIsReadyWithResult(go_context.Background(), nsToEnsure, ctx.namespaceClient, ctx.resourceTerminatingTimeout, ctx.resourceDeletionStatusTracker)
 		if err != nil {
 			errs.AddVeleroError(err)
 			return warnings, errs, itemExists
@@ -1477,8 +1481,12 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 			}
 			ctx.restoredItems[itemKey] = restoredItemStatus{action: ItemRestoreResultCreated, itemExists: true, createdName: nsToEnsure.Name}
 		}
-		if err := ctx.registerOwnerRefNamespace(nsPath, nsToEnsure, nsCreated); err != nil {
-			warnings.Add("", err)
+		if err := ctx.registerOwnerRefNamespace(nsPath, nsToEnsure, liveNS, nsCreated); err != nil {
+			if nsCreated && ctx.ownerRefRelink != nil && ctx.ownerRefRelink.Scope.IsInScope(corev1api.SchemeGroupVersion.WithKind("Namespace")) {
+				errs.Add("", err)
+			} else {
+				warnings.Add("", err)
+			}
 		}
 	}
 

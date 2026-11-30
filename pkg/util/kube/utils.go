@@ -82,6 +82,15 @@ func NamespaceAndName(objMeta metav1.Object) string {
 //	namespace already exists and is not ready, this function will return (false, false, nil).
 //	If the namespace exists and is marked for deletion, this function will wait up to the timeout for it to fully delete.
 func EnsureNamespaceExistsAndIsReady(ctx context.Context, namespace *corev1api.Namespace, client corev1client.NamespaceInterface, timeout time.Duration, resourceDeletionStatusTracker ResourceDeletionStatusTracker) (ready bool, nsCreated bool, err error) {
+	ready, created, _, err := EnsureNamespaceExistsAndIsReadyWithResult(ctx, namespace, client, timeout, resourceDeletionStatusTracker)
+	return ready, created, err
+}
+
+// EnsureNamespaceExistsAndIsReadyWithResult also returns the server Namespace
+// observed by GET or returned by Create, as the third return value. A created
+// result retains the UID from the Create response, so callers cannot mistake a
+// later replacement for it.
+func EnsureNamespaceExistsAndIsReadyWithResult(ctx context.Context, namespace *corev1api.Namespace, client corev1client.NamespaceInterface, timeout time.Duration, resourceDeletionStatusTracker ResourceDeletionStatusTracker) (ready bool, nsCreated bool, live *corev1api.Namespace, err error) {
 	// nsCreated tells whether the namespace was created by this method
 	// required for keeping track of number of restored items
 	// if namespace is marked for deletion, and we timed out, report an error
@@ -117,6 +126,7 @@ func EnsureNamespaceExistsAndIsReady(ctx context.Context, namespace *corev1api.N
 		}
 
 		// clusterNS found, is not nil, and not marked for deletion, therefore we shouldn't create it.
+		live = clusterNS
 		ready = true
 		return true, nil
 	})
@@ -124,38 +134,47 @@ func EnsureNamespaceExistsAndIsReady(ctx context.Context, namespace *corev1api.N
 	// err will be set if we timed out or encountered issues retrieving the namespace,
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, nsCreated, ctx.Err()
+			return false, nsCreated, nil, ctx.Err()
 		}
 		if terminatingNamespace {
 			// If the namespace is marked for deletion, and we timed out, adding it in tracker
 			resourceDeletionStatusTracker.Add(namespace.Kind, namespace.Name, namespace.Name)
-			return false, nsCreated, errors.Wrapf(err, "timed out waiting for terminating namespace %s to disappear before restoring", namespace.Name)
+			return false, nsCreated, nil, errors.Wrapf(err, "timed out waiting for terminating namespace %s to disappear before restoring", namespace.Name)
 		} else if namespaceAlreadyInDeletionTracker {
 			// If the namespace is already in the tracker, return an error.
-			return false, nsCreated, errors.Wrapf(err, "skipping polling for terminating namespace %s", namespace.Name)
+			return false, nsCreated, nil, errors.Wrapf(err, "skipping polling for terminating namespace %s", namespace.Name)
 		}
-		return false, nsCreated, errors.Wrapf(err, "error getting namespace %s", namespace.Name)
+		return false, nsCreated, nil, errors.Wrapf(err, "error getting namespace %s", namespace.Name)
 	}
 
 	// In the case the namespace already exists and isn't marked for deletion, assume it's ready for use.
 	if ready {
-		return true, nsCreated, nil
+		return true, nsCreated, live, nil
 	}
 
 	clusterNS, err := client.Create(ctx, namespace, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
+		// AlreadyExists normally has no response object; this is not our creation.
+		if clusterNS == nil || clusterNS.Name == "" {
+			clusterNS, err = client.Get(ctx, namespace.Name, metav1.GetOptions{})
+			if err != nil {
+				return false, nsCreated, nil, errors.Wrapf(err, "error getting namespace %s after create race", namespace.Name)
+			}
+		}
 		if clusterNS != nil && (clusterNS.GetDeletionTimestamp() != nil || clusterNS.Status.Phase == corev1api.NamespaceTerminating) {
 			// Somehow created after all our polling and marked for deletion, return an error
-			return false, nsCreated, errors.Errorf("namespace %s created and marked for termination after timeout", namespace.Name)
+			return false, nsCreated, nil, errors.Errorf("namespace %s created and marked for termination after timeout", namespace.Name)
 		}
 	} else if err != nil {
-		return false, nsCreated, errors.Wrapf(err, "error creating namespace %s", namespace.Name)
+		return false, nsCreated, nil, errors.Wrapf(err, "error creating namespace %s", namespace.Name)
 	} else {
 		nsCreated = true
 	}
 
+	live = clusterNS
+
 	// The namespace created successfully
-	return true, nsCreated, nil
+	return true, nsCreated, live, nil
 }
 
 // GetVolumeDirectory gets the name of the directory on the host, under /var/lib/kubelet/pods/<podUID>/volumes/,

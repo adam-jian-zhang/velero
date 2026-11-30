@@ -52,10 +52,10 @@ func IsDeniedGroupKind(gk schema.GroupKind) bool {
 	return false
 }
 
-// IsDeniedChildGroupKind excludes workloads and Namespaces from relinking their
+// IsDeniedChildGroupKind excludes workloads from relinking their
 // own ownerReferences. It does not prevent registration of their parent UID mappings.
 func IsDeniedChildGroupKind(gk schema.GroupKind) bool {
-	return gk == (schema.GroupKind{Group: "", Kind: "Namespace"}) || IsDeniedGroupKind(gk)
+	return IsDeniedGroupKind(gk)
 }
 
 type ScopeEntry struct {
@@ -66,6 +66,7 @@ type ScopeEntry struct {
 type Scope struct {
 	entries         map[ScopeEntry]struct{}
 	excludedEntries map[ScopeEntry]struct{}
+	namespaceOptIn  bool
 }
 
 func NewScope() *Scope {
@@ -74,6 +75,9 @@ func NewScope() *Scope {
 
 func (s *Scope) IsInScope(gvk schema.GroupVersionKind) bool {
 	if s == nil || IsDeniedChildGroupKind(gvk.GroupKind()) {
+		return false
+	}
+	if gvk.Group == "" && gvk.Kind == "Namespace" && !s.namespaceOptIn {
 		return false
 	}
 	return !matchesScopeEntries(s.excludedEntries, gvk) && matchesScopeEntries(s.entries, gvk)
@@ -85,7 +89,7 @@ func matchesScopeEntries(entries map[ScopeEntry]struct{}, gvk schema.GroupVersio
 	return exact || group
 }
 
-// MergeConfigMap validates a source before adding any of its entries. PVCs may
+// MergeConfigMap validates a source before adding any of its entries. PVCs and Namespaces may
 // only be selected by a per-restore source, never by a server baseline. Per-restore
 // outOfScope entries override all inclusions without affecting parent UID registration.
 func (s *Scope) MergeConfigMap(cm *corev1api.ConfigMap, baseline bool) error {
@@ -116,9 +120,15 @@ func (s *Scope) MergeConfigMap(cm *corev1api.ConfigMap, baseline bool) error {
 		if baseline && entry.Group == "" && entry.Kind == "PersistentVolumeClaim" {
 			return fmt.Errorf("PersistentVolumeClaim requires explicit per-restore opt-in and cannot appear in a server baseline")
 		}
+		if baseline && entry.Group == "" && entry.Kind == "Namespace" {
+			return fmt.Errorf("namespace requires explicit per-restore opt-in and cannot appear in a server baseline")
+		}
 	}
 	for _, entry := range entries {
 		s.entries[entry] = struct{}{}
+		if !baseline && entry.Group == "" && entry.Kind == "Namespace" {
+			s.namespaceOptIn = true
+		}
 	}
 	for _, entry := range exclusions {
 		s.excludedEntries[entry] = struct{}{}

@@ -15,13 +15,11 @@ limitations under the License.
 package restore
 
 import (
-	"context"
 	"fmt"
 	"os"
 
 	corev1api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -32,9 +30,9 @@ import (
 )
 
 // Namespaces bypass restoreItem, including those ensured for additional items.
-// Register parent mappings only; child scope always excludes Namespace relinking.
+// Register parent mappings and queue newly created, opted-in Namespace children.
 // Read source metadata from the archive because getNamespace strips UID and owners.
-func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired *corev1api.Namespace, created bool) error {
+func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired, live *corev1api.Namespace, created bool) error {
 	key := path + "/" + desired.Name
 	if ctx.ownerRefRelink == nil || ctx.ownerRefNamespaces[key] {
 		return nil
@@ -49,11 +47,11 @@ func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired *corev
 	if err != nil {
 		return fmt.Errorf("decode ownerReference source namespace %s: %w", desired.Name, err)
 	}
-	getCtx, cancel := OwnerRefStageContext(context.Background(), ctx.resourceTimeout)
-	defer cancel()
-	live, err := ctx.namespaceClient.Get(getCtx, desired.Name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get namespace %s for ownerReference registration: %w", desired.Name, err)
+	if live == nil {
+		return fmt.Errorf("missing server namespace %s for ownerReference registration", desired.Name)
+	}
+	if created && live.UID == "" && ctx.ownerRefRelink.Scope.IsInScope(corev1api.SchemeGroupVersion.WithKind("Namespace")) {
+		return fmt.Errorf("missing created UID for namespace %s ownerReference relinking", desired.Name)
 	}
 	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
 	if err != nil {

@@ -16,6 +16,7 @@ package restore
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -267,108 +268,142 @@ func TestOwnerRefExcludedChildStillSuppliesParentUID(t *testing.T) {
 	assert.Empty(t, live.GetOwnerReferences())
 }
 
-func TestOwnerRefNamespacesRegisterAsParentsOnly(t *testing.T) {
-	for _, mode := range []string{"explicit", "implicit", "additional", "existing equal", "existing different", "existing update", "synthesized"} {
-		t.Run(mode, func(t *testing.T) {
-			h := newHarness(t)
-			h.AddItems(t, velerotest.Namespaces())
-			h.AddItems(t, velerotest.Secrets())
-			// getNamespace reads the extracted archive from disk.
-			h.restorer.fileSystem = filesystem.NewFileSystem()
-			h.restorer.resourcePriorities.HighPriorities = []string{"namespaces"}
-			h.KubeClient.PrependReactor("create", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
-				ns := action.(ktesting.CreateAction).GetObject().(*corev1api.Namespace).DeepCopy()
-				ns.UID = types.UID("created-" + ns.Name)
-				return true, ns, h.KubeClient.Tracker().Create(action.GetResource(), ns, "")
-			})
-			h.DynamicClient.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
-				obj := action.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
-				obj.SetUID(types.UID("created-" + obj.GetName()))
-				return true, obj, h.DynamicClient.Tracker().Create(action.GetResource(), obj, action.GetNamespace())
-			})
-			root := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "root", UID: "root-old"}}
-			ns := &corev1api.Namespace{TypeMeta: root.TypeMeta, ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "namespace-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: root.UID}}}}
-			child := &corev1api.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: ns.Name, UID: "child-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: ns.Name, UID: ns.UID}}}}
-			r := defaultRestore().Result()
-			if mode == "implicit" || mode == "additional" || mode == "synthesized" {
-				r.Spec.IncludedResources = []string{"secrets"}
-			}
-			existing := mode == "existing equal" || mode == "existing different" || mode == "existing update"
-			if existing {
-				live := ns.DeepCopy()
-				live.UID = "existing-namespace"
-				live.OwnerReferences = []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "ClusterOwner", Name: "live-owner", UID: "live-owner-uid"}}
-				if mode != "existing equal" {
-					live.Labels = map[string]string{"changed": "true"}
-				}
-				if mode == "existing update" {
-					r.Spec.ExistingResourcePolicy = velerov1.ResourcePolicyTypeUpdate
-				}
-				require.NoError(t, h.KubeClient.Tracker().Add(live))
-			}
-			scope := ownerref.NewScope()
-			require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Secret\n- kind: PersistentVolumeClaim"}}, false))
-			state := ownerref.NewState(scope)
-			archive := velerotest.NewTarWriter(t).AddItems("secrets", child)
-			if mode != "synthesized" {
-				archive.AddItems("namespaces", root, ns)
-			}
-			var actions []riav2.RestoreItemAction
-			if mode == "additional" {
-				// The outer item passes the selector, while its additional item
-				// first ensures work through restoreItem's namespace path.
-				outer := &corev1api.Secret{TypeMeta: child.TypeMeta, ObjectMeta: metav1.ObjectMeta{Name: "outer", Namespace: "root", Labels: map[string]string{"selected": "true"}}}
-				archive.AddItems("secrets", outer)
-				r.Spec.LabelSelector = &metav1.LabelSelector{MatchLabels: outer.Labels}
-				actions = append(actions, &pluggableAction{
-					selector: velero.ResourceSelector{IncludedResources: []string{"secrets"}},
-					executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
-						out := &velero.RestoreItemActionExecuteOutput{UpdatedItem: input.Item}
-						if input.Item.(*unstructured.Unstructured).GetName() == "outer" {
-							out.AdditionalItems = []velero.ResourceIdentifier{{GroupResource: schema.GroupResource{Resource: "secrets"}, Namespace: "work", Name: "child"}}
-						}
-						return out, nil
-					},
+func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
+	for _, mode := range []string{"explicit", "implicit", "additional", "existing equal", "existing different", "existing update", "synthesized", "remapped"} {
+		for _, optIn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/opt-in=%t", mode, optIn), func(t *testing.T) {
+				h := newHarness(t)
+				h.AddItems(t, velerotest.Namespaces())
+				h.AddItems(t, velerotest.Secrets())
+				// getNamespace reads the extracted archive from disk.
+				h.restorer.fileSystem = filesystem.NewFileSystem()
+				h.restorer.resourcePriorities.HighPriorities = []string{"namespaces"}
+				h.KubeClient.PrependReactor("create", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
+					ns := action.(ktesting.CreateAction).GetObject().(*corev1api.Namespace).DeepCopy()
+					assert.Empty(t, ns.OwnerReferences, "creation must strip backup ownership")
+					ns.UID = types.UID("created-" + ns.Name)
+					return true, ns, h.KubeClient.Tracker().Create(action.GetResource(), ns, "")
 				})
-			}
-			warnings, errs := h.restorer.Restore(&Request{Restore: r, Backup: defaultBackup().Result(), Log: h.log, OwnerRefRelink: state, BackupReader: archive.Done()}, actions, nil)
-			require.True(t, errs.IsEmpty(), "%+v", errs)
-			require.True(t, warnings.IsEmpty(), "%+v", warnings)
-			records, queue := state.Complete()
-			if mode == "existing different" || mode == "synthesized" {
-				assert.NotContains(t, records, ns.UID)
-			} else {
-				require.Contains(t, records, ns.UID)
-				assert.Equal(t, ownerref.ScopeCluster, records[ns.UID].Scope)
-				assert.NotEqual(t, ns.UID, records[ns.UID].LiveUID)
-			}
-			require.Len(t, queue, 1, "only the Secret child should be queued, even when a namespace is ensured repeatedly")
-			for _, req := range queue {
-				assert.NotEqual(t, "Namespace", req.Kind)
-				if req.Name == "child" && mode != "existing different" && mode != "synthesized" {
-					resolved := resolveOwnerReferences(req, records, &warnings)
-					require.Len(t, resolved, 1)
-					assert.Equal(t, records[ns.UID].LiveUID, resolved[0].UID)
-					// A PVC uses the workload parent filter, not the child deny list.
-					pvc := req
-					pvc.Kind = "PersistentVolumeClaim"
-					require.True(t, scope.IsInScope(schema.GroupVersionKind{Version: "v1", Kind: pvc.Kind}))
-					resolved = resolveOwnerReferences(pvc, records, &warnings)
-					require.Len(t, resolved, 1)
-					assert.Equal(t, records[ns.UID].LiveUID, resolved[0].UID)
-					assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+				h.DynamicClient.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+					obj := action.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+					obj.SetUID(types.UID("created-" + obj.GetName()))
+					return true, obj, h.DynamicClient.Tracker().Create(action.GetResource(), obj, action.GetNamespace())
+				})
+				root := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "root", UID: "root-old"}}
+				ns := &corev1api.Namespace{TypeMeta: root.TypeMeta, ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "namespace-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: root.UID}}}}
+				child := &corev1api.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: ns.Name, UID: "child-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: ns.Name, UID: ns.UID}}}}
+				r := defaultRestore().Result()
+				targetName := ns.Name
+				if mode == "remapped" {
+					targetName = "remapped"
+					r.Spec.NamespaceMapping = map[string]string{ns.Name: targetName}
 				}
-			}
-			live, err := h.KubeClient.CoreV1().Namespaces().Get(t.Context(), ns.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			if existing {
-				assert.Equal(t, []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "ClusterOwner", Name: "live-owner", UID: "live-owner-uid"}}, live.OwnerReferences)
-			} else {
-				assert.Empty(t, live.OwnerReferences, "new namespaces must retain stripped ownership")
-			}
-			if mode == "synthesized" {
-				assert.Len(t, records, 1, "without an archive Namespace, only the Secret has a backup UID mapping")
-			}
-		})
+				if mode == "implicit" || mode == "additional" || mode == "synthesized" {
+					r.Spec.IncludedResources = []string{"secrets"}
+				}
+				existing := mode == "existing equal" || mode == "existing different" || mode == "existing update"
+				if existing {
+					live := ns.DeepCopy()
+					live.UID = "existing-namespace"
+					live.OwnerReferences = []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "ClusterOwner", Name: "live-owner", UID: "live-owner-uid"}}
+					if mode != "existing equal" {
+						live.Labels = map[string]string{"changed": "true"}
+					}
+					if mode == "existing update" {
+						r.Spec.ExistingResourcePolicy = velerov1.ResourcePolicyTypeUpdate
+					}
+					require.NoError(t, h.KubeClient.Tracker().Add(live))
+				}
+				scope := ownerref.NewScope()
+				require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Secret\n- kind: PersistentVolumeClaim"}}, false))
+				if optIn {
+					require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace"}}, false))
+				}
+				state := ownerref.NewState(scope)
+				archive := velerotest.NewTarWriter(t).AddItems("secrets", child)
+				if mode != "synthesized" {
+					archive.AddItems("namespaces", root, ns)
+				}
+				var actions []riav2.RestoreItemAction
+				if mode == "additional" {
+					// The outer item passes the selector, while its additional item
+					// first ensures work through restoreItem's namespace path.
+					outer := &corev1api.Secret{TypeMeta: child.TypeMeta, ObjectMeta: metav1.ObjectMeta{Name: "outer", Namespace: "root", Labels: map[string]string{"selected": "true"}}}
+					archive.AddItems("secrets", outer)
+					r.Spec.LabelSelector = &metav1.LabelSelector{MatchLabels: outer.Labels}
+					actions = append(actions, &pluggableAction{
+						selector: velero.ResourceSelector{IncludedResources: []string{"secrets"}},
+						executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+							out := &velero.RestoreItemActionExecuteOutput{UpdatedItem: input.Item}
+							if input.Item.(*unstructured.Unstructured).GetName() == "outer" {
+								out.AdditionalItems = []velero.ResourceIdentifier{{GroupResource: schema.GroupResource{Resource: "secrets"}, Namespace: "work", Name: "child"}}
+							}
+							return out, nil
+						},
+					})
+				}
+				warnings, errs := h.restorer.Restore(&Request{Restore: r, Backup: defaultBackup().Result(), Log: h.log, OwnerRefRelink: state, BackupReader: archive.Done()}, actions, nil)
+				require.True(t, errs.IsEmpty(), "%+v", errs)
+				require.True(t, warnings.IsEmpty(), "%+v", warnings)
+				records, queue := state.Complete()
+				if mode == "existing different" || mode == "synthesized" {
+					assert.NotContains(t, records, ns.UID)
+				} else {
+					require.Contains(t, records, ns.UID)
+					assert.Equal(t, ownerref.ScopeCluster, records[ns.UID].Scope)
+					assert.NotEqual(t, ns.UID, records[ns.UID].LiveUID)
+				}
+				wantQueue := 1
+				if optIn && !existing && mode != "synthesized" {
+					wantQueue++
+				}
+				require.Len(t, queue, wantQueue, "each created, eligible child must queue once")
+				for _, req := range queue {
+					if req.Kind == "Namespace" {
+						assert.Equal(t, targetName, req.Name)
+						assert.Empty(t, req.Namespace)
+						assert.Equal(t, types.UID("created-"+targetName), req.RestoredUID)
+						assert.Equal(t, ownerref.ScopeCluster, req.Scope)
+						assert.Equal(t, ns.OwnerReferences, req.OwnerReferences)
+						if rootRecord, ok := records[root.UID]; ok {
+							nsWarnings := results.Result{}
+							resolved := resolveOwnerReferences(req, records, &nsWarnings)
+							require.Len(t, resolved, 1)
+							assert.Equal(t, rootRecord.LiveUID, resolved[0].UID)
+							assert.True(t, nsWarnings.IsEmpty(), "%+v", nsWarnings)
+						}
+						continue
+					}
+					if req.Name == "child" && mode != "existing different" && mode != "synthesized" {
+						resolved := resolveOwnerReferences(req, records, &warnings)
+						if mode == "remapped" {
+							assert.Empty(t, resolved, "references to renamed Namespace parents remain omissions")
+							assert.False(t, warnings.IsEmpty())
+							continue
+						}
+						require.Len(t, resolved, 1)
+						assert.Equal(t, records[ns.UID].LiveUID, resolved[0].UID)
+						// A PVC uses the workload parent filter, not the child deny list.
+						pvc := req
+						pvc.Kind = "PersistentVolumeClaim"
+						require.True(t, scope.IsInScope(schema.GroupVersionKind{Version: "v1", Kind: pvc.Kind}))
+						resolved = resolveOwnerReferences(pvc, records, &warnings)
+						require.Len(t, resolved, 1)
+						assert.Equal(t, records[ns.UID].LiveUID, resolved[0].UID)
+						assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+					}
+				}
+				live, err := h.KubeClient.CoreV1().Namespaces().Get(t.Context(), targetName, metav1.GetOptions{})
+				require.NoError(t, err)
+				if existing {
+					assert.Equal(t, []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "ClusterOwner", Name: "live-owner", UID: "live-owner-uid"}}, live.OwnerReferences)
+				} else {
+					assert.Empty(t, live.OwnerReferences, "new namespaces must retain stripped ownership")
+				}
+				if mode == "synthesized" {
+					assert.Len(t, records, 1, "without an archive Namespace, only the Secret has a backup UID mapping")
+				}
+			})
+		}
 	}
 }
