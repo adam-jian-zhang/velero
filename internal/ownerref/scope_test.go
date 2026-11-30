@@ -44,7 +44,7 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 		{"pod denied", "- kind: Pod", false, true},
 		{"job denied", "- group: batch\n  kind: Job", false, true},
 		{"namespace baseline denied", "- kind: Namespace", true, true},
-		{"namespace per-restore denied", "- group: ''\n  kind: Namespace", false, true},
+		{"namespace per-restore allowed", "- group: ''\n  kind: Namespace", false, false},
 		{"pvc baseline denied", "- kind: PersistentVolumeClaim", true, true},
 		{"pvc delta", "- kind: PersistentVolumeClaim", false, false},
 	} {
@@ -58,7 +58,6 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 				require.NoError(t, err)
 			}
 			assert.False(t, s.IsInScope(schema.GroupVersionKind{Group: "apps", Kind: "ReplicaSet"}))
-			assert.False(t, s.IsInScope(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}))
 		})
 	}
 	s := NewScope()
@@ -69,16 +68,22 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 	}
 }
 
-func TestScopeNamespaceIsDeniedOnlyAsChild(t *testing.T) {
+func TestScopeNamespaceRequiresExplicitRestoreOptIn(t *testing.T) {
 	namespace := schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}
 	s := NewScope()
 	require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}}, false))
 	assert.False(t, s.IsInScope(namespace))
-	// The child boundary holds even if an internal caller bypasses validation.
+	// Merged inclusions alone cannot grant per-restore opt-in.
 	s.entries[ScopeEntry{Kind: "Namespace"}] = struct{}{}
-	s.excludedEntries = nil
+	s.excludedEntries = make(map[ScopeEntry]struct{})
 	assert.False(t, s.IsInScope(namespace))
-	assert.True(t, IsDeniedChildGroupKind(namespace.GroupKind()))
+	assert.False(t, IsDeniedChildGroupKind(namespace.GroupKind()))
+	require.Error(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace\n- kind: Pod"}}, false))
+	assert.False(t, s.IsInScope(namespace), "failed validation must not enable Namespace opt-in")
+	require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace"}}, false))
+	assert.True(t, s.IsInScope(namespace))
+	require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}}, false))
+	assert.False(t, s.IsInScope(namespace), "exclusion wins over explicit opt-in")
 	assert.False(t, IsDeniedGroupKind(namespace.GroupKind()), "Namespace must remain eligible as a PVC parent")
 	for _, workload := range DenyListGroupKinds {
 		assert.True(t, IsDeniedChildGroupKind(workload))

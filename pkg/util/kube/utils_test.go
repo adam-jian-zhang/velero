@@ -888,3 +888,36 @@ func TestGetVolumeModeByPV(t *testing.T) {
 		})
 	}
 }
+
+func TestEnsureNamespaceExistsAndIsReadyWithResult(t *testing.T) {
+	for _, mode := range []string{"created", "existing", "create race", "create race empty result"} {
+		t.Run(mode, func(t *testing.T) {
+			desired := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "work"}}
+			live := desired.DeepCopy()
+			live.UID = "server-uid"
+			nsClient := &velerotest.FakeNamespaceClient{}
+			defer nsClient.AssertExpectations(t)
+			if mode == "existing" {
+				nsClient.On("Get", "work", metav1.GetOptions{}).Return(live, nil).Once()
+			} else {
+				nsClient.On("Get", "work", metav1.GetOptions{}).Return((*corev1api.Namespace)(nil), apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, "work")).Once()
+				if mode == "created" {
+					nsClient.On("Create", desired).Return(live, nil).Once()
+				} else {
+					var conflictResult *corev1api.Namespace
+					if mode == "create race empty result" {
+						conflictResult = &corev1api.Namespace{}
+					}
+					nsClient.On("Create", desired).Return(conflictResult, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "namespaces"}, "work")).Once()
+					nsClient.On("Get", "work", metav1.GetOptions{}).Return(live, nil).Once()
+				}
+			}
+			ready, created, result, err := EnsureNamespaceExistsAndIsReadyWithResult(t.Context(), desired, nsClient, time.Second, NewResourceDeletionStatusTracker())
+			require.NoError(t, err)
+			assert.True(t, ready)
+			assert.Equal(t, mode == "created", created)
+			assert.Same(t, live, result, "preserve the server response without a post-create GET")
+			assert.Empty(t, desired.UID, "do not mutate the desired Namespace")
+		})
+	}
+}

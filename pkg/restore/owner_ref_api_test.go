@@ -86,4 +86,44 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	snapshots := &corev1api.ConfigMapList{}
 	require.NoError(t, c.List(ctx, snapshots, client.InNamespace(ns.Name)))
 	assert.Len(t, snapshots.Items, 2, "single-stage relinking must not create snapshot ConfigMaps")
+
+	// Namespace children use the same optimistic merge path, preserving a live
+	// owner and retrying from a fresh GET after a concurrent Namespace update.
+	root := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ownerref-root"}}
+	liveOwner := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ownerref-live-owner"}}
+	require.NoError(t, c.Create(ctx, root))
+	require.NoError(t, c.Create(ctx, liveOwner))
+	ns.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: liveOwner.Name, UID: liveOwner.UID}}
+	require.NoError(t, c.Update(ctx, ns))
+	originalLiveRef := ns.OwnerReferences[0]
+	namespaceState := ownerref.NewState(ownerref.NewScope())
+	namespaceState.Enqueue(ownerref.OwnerPatchRequest{
+		Version: "v1", Kind: "Namespace", Name: ns.Name, RestoredUID: ns.UID, Scope: ownerref.ScopeCluster,
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: "backup-root"}},
+	})
+	namespaceState.Register("backup-root", ownerref.UIDMappingRecord{LiveUID: root.UID, GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: root.Name, Scope: ownerref.ScopeCluster})
+	namespacePatches := 0
+	intercept := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		namespacePatches++
+		if namespacePatches == 1 {
+			concurrent := &corev1api.Namespace{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: ns.Name}, concurrent))
+			concurrent.Annotations = map[string]string{"concurrent": "preserved"}
+			require.NoError(t, c.Update(ctx, concurrent))
+		}
+		return c.Patch(ctx, obj, patch, opts...)
+	}}
+	warnings, errs = ApplyOwnerRefRelinking(ctx, intercept, r, namespaceState)
+	require.True(t, warnings.IsEmpty(), "%+v", warnings)
+	require.True(t, errs.IsEmpty(), "%+v", errs)
+	assert.Equal(t, 2, namespacePatches)
+	assert.Equal(t, 2, r.Status.OwnerRefsRelinked)
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: ns.Name}, ns))
+	require.Len(t, ns.OwnerReferences, 2)
+	assert.Equal(t, originalLiveRef, ns.OwnerReferences[0])
+	assert.Equal(t, root.UID, ns.OwnerReferences[1].UID)
+	assert.Equal(t, "preserved", ns.Annotations["concurrent"])
+	require.NoError(t, c.Update(ctx, r))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
+	assert.Equal(t, 2, loaded.Status.OwnerRefsRelinked)
 }

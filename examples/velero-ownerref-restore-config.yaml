@@ -10,6 +10,10 @@ data:
   inScope: |
     - group: ""
       kind: PersistentVolumeClaim
+    # Opt in only when restoring Namespace ownership and its cascading deletion
+    # semantics is intended. Existing destination Namespaces are never relinked.
+    - group: ""
+      kind: Namespace
   outOfScope: |
     - group: cluster.x-k8s.io
       kind: Machine

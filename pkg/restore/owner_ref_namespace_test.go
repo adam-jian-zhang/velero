@@ -1,0 +1,224 @@
+/*
+Copyright The Velero Contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package restore
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	ktesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/velero-io/velero/internal/ownerref"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	riav2 "github.com/velero-io/velero/pkg/plugin/velero/restoreitemaction/v2"
+	velerotest "github.com/velero-io/velero/pkg/test"
+	"github.com/velero-io/velero/pkg/util/filesystem"
+	"github.com/velero-io/velero/pkg/util/results"
+)
+
+func namespaceOwnerRefState(t *testing.T, child *corev1api.Namespace) *ownerref.OwnerRefRelinkState {
+	t.Helper()
+	scope := ownerref.NewScope()
+	require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace"}}, false))
+	state := ownerref.NewState(scope)
+	// The owner is registered after the child was queued.
+	state.Enqueue(ownerref.OwnerPatchRequest{
+		Version: "v1", Kind: "Namespace", Name: child.Name, RestoredUID: child.UID, Scope: ownerref.ScopeCluster,
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}},
+	})
+	state.Register("root-old", ownerref.UIDMappingRecord{LiveUID: "root-new", GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: "root", Scope: ownerref.ScopeCluster})
+	return state
+}
+
+func TestOwnerRefNamespacePatchAndIdentity(t *testing.T) {
+	for _, mode := range []string{"success", "replacement", "replacement after conflict", "missing UID", "forbidden"} {
+		t.Run(mode, func(t *testing.T) {
+			child := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "created-work", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "live-owner", UID: "live-owner-uid"}}}}
+			state := namespaceOwnerRefState(t, child)
+			if mode == "replacement" {
+				child.UID = "replacement"
+			}
+			if mode == "missing UID" {
+				child.UID = ""
+				state = namespaceOwnerRefState(t, child)
+				child.UID = "created-work"
+			}
+			base := newOwnerRefRestoreClient(t, child)
+			patches := 0
+			c := &ownerRefInterceptClient{Client: base}
+			c.patch = func(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if obj.GetObjectKind().GroupVersionKind().Kind != "Namespace" {
+					return base.Patch(ctx, obj, p, opts...)
+				}
+				patches++
+				if mode == "forbidden" {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, obj.GetName(), fmt.Errorf("denied"))
+				}
+				if mode == "replacement after conflict" {
+					require.NoError(t, base.Delete(ctx, child))
+					replacement := child.DeepCopy()
+					replacement.UID = "replacement"
+					replacement.ResourceVersion = ""
+					require.NoError(t, base.Create(ctx, replacement))
+					return apierrors.NewConflict(schema.GroupResource{Resource: "namespaces"}, child.Name, fmt.Errorf("replaced"))
+				}
+				return base.Patch(ctx, obj, p, opts...)
+			}
+			// A failed Namespace must not prevent another child from being patched.
+			other := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "work", UID: "other-uid"}}
+			require.NoError(t, base.Create(t.Context(), other))
+			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Name: other.Name, Namespace: other.Namespace, RestoredUID: other.UID, Scope: ownerref.ScopeNamespaced, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}})
+			r := newOwnerRefRestore()
+			warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, r, state)
+			assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+			loaded := &corev1api.Namespace{}
+			require.NoError(t, base.Get(t.Context(), client.ObjectKey{Name: child.Name}, loaded))
+			if mode == "success" {
+				assert.True(t, errs.IsEmpty(), "%+v", errs)
+				assert.Equal(t, 2, r.Status.OwnerRefsRelinked)
+				require.Len(t, loaded.OwnerReferences, 2)
+				assert.Equal(t, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-new"}, loaded.OwnerReferences[1])
+			} else {
+				assert.False(t, errs.IsEmpty())
+				assert.Equal(t, 1, r.Status.OwnerRefsRelinked)
+				assert.Equal(t, child.OwnerReferences, loaded.OwnerReferences, "failed Namespace ownership remains untouched")
+				if mode == "replacement" || mode == "missing UID" {
+					assert.Zero(t, patches)
+				} else {
+					assert.Equal(t, 1, patches)
+				}
+			}
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(other), other))
+			require.Len(t, other.OwnerReferences, 1)
+		})
+	}
+}
+
+func TestOwnerRefNamespaceRejectsNamespacedOwner(t *testing.T) {
+	child := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "created-work"}}
+	state := namespaceOwnerRefState(t, child)
+	records, queue := state.Complete()
+	record := records["root-old"]
+	queue[0].OwnerReferences[0].Kind = "ConfigMap"
+	record.GroupKind.Kind = "ConfigMap"
+	record.Scope = ownerref.ScopeNamespaced
+	record.Namespace = child.Name
+	records["root-old"] = record
+	warnings := results.Result{}
+	assert.Empty(t, resolveOwnerReferences(queue[0], records, &warnings))
+	assert.Contains(t, fmt.Sprint(warnings), "invalid owner scope")
+}
+
+func TestOwnerRefNamespaceCreateResponseIdentityAndRegistrationErrors(t *testing.T) {
+	for _, additional := range []bool{false, true} {
+		for _, mode := range []string{"create response", "missing UID", "corrupt archive", "parent-only warning"} {
+			t.Run(fmt.Sprintf("%s/additional=%t", mode, additional), func(t *testing.T) {
+				h := newHarness(t)
+				h.AddItems(t, velerotest.Namespaces())
+				h.AddItems(t, velerotest.Secrets())
+				fs := &namespaceSourceFileSystem{Interface: filesystem.NewFileSystem()}
+				h.restorer.fileSystem = fs
+				scope := ownerref.NewScope()
+				if mode != "parent-only warning" {
+					require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace"}}, false))
+				}
+				state := ownerref.NewState(scope)
+				ns := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "backup-work", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}}}
+				h.KubeClient.PrependReactor("create", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
+					created := action.(ktesting.CreateAction).GetObject().(*corev1api.Namespace).DeepCopy()
+					created.UID = "created-work"
+					if mode == "missing UID" {
+						created.UID = ""
+					}
+					if mode == "corrupt archive" || mode == "parent-only warning" {
+						fs.corrupt = true
+					}
+					// The cluster changes immediately after Create; registration must
+					// preserve created-work instead of reading this replacement UID.
+					live := created.DeepCopy()
+					live.UID = "replacement-work"
+					return true, created, h.KubeClient.Tracker().Add(live)
+				})
+				archive := velerotest.NewTarWriter(t).AddItems("namespaces", ns)
+				r := defaultRestore().Result()
+				var actions []riav2.RestoreItemAction
+				if additional {
+					// Force namespace creation through restoreItem's additional-item path.
+					child := &corev1api.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: ns.Name}}
+					outer := child.DeepCopy()
+					outer.Name, outer.Namespace = "outer", "root"
+					outer.Labels = map[string]string{"selected": "true"}
+					archive.AddItems("secrets", child, outer)
+					require.NoError(t, h.KubeClient.Tracker().Add(&corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "root", UID: "root-new"}}))
+					r.Spec.IncludedResources = []string{"secrets"}
+					r.Spec.LabelSelector = &metav1.LabelSelector{MatchLabels: outer.Labels}
+					actions = append(actions, &pluggableAction{
+						selector: velero.ResourceSelector{IncludedResources: []string{"secrets"}},
+						executeFunc: func(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error) {
+							out := &velero.RestoreItemActionExecuteOutput{UpdatedItem: input.Item}
+							if input.Item.(*unstructured.Unstructured).GetName() == "outer" {
+								out.AdditionalItems = []velero.ResourceIdentifier{{GroupResource: schema.GroupResource{Resource: "secrets"}, Namespace: "work", Name: "child"}}
+							}
+							return out, nil
+						},
+					})
+				}
+				warnings, errs := h.restorer.Restore(&Request{Restore: r, Backup: defaultBackup().Result(), Log: h.log, OwnerRefRelink: state, BackupReader: archive.Done()}, actions, nil)
+				records, queue := state.Complete()
+				if mode == "create response" {
+					require.True(t, errs.IsEmpty(), "%+v", errs)
+					require.True(t, warnings.IsEmpty(), "%+v", warnings)
+					require.Len(t, queue, 1)
+					assert.Equal(t, types.UID("created-work"), queue[0].RestoredUID)
+					assert.Equal(t, types.UID("created-work"), records[ns.UID].LiveUID)
+				} else {
+					assert.Empty(t, queue)
+					if mode == "parent-only warning" {
+						assert.True(t, errs.IsEmpty(), "%+v", errs)
+						assert.False(t, warnings.IsEmpty())
+					} else {
+						assert.False(t, errs.IsEmpty())
+					}
+				}
+			})
+		}
+	}
+}
+
+// Corrupt only the registration read after the namespace Create. getNamespace
+// reads the original file directly; unrelated backup items remain readable.
+type namespaceSourceFileSystem struct {
+	filesystem.Interface
+	corrupt bool
+}
+
+func (fs *namespaceSourceFileSystem) ReadFile(path string) ([]byte, error) {
+	if fs.corrupt && filepath.Base(path) == "work.json" && filepath.Base(filepath.Dir(path)) == "cluster" {
+		return []byte("invalid-json"), nil
+	}
+	return fs.Interface.ReadFile(path)
+}
