@@ -87,7 +87,8 @@ func TestOwnerRefMergeFieldPrecedence(t *testing.T) {
 			unrelated.APIVersion = "example.io/removed"
 			originalLive, originalIncoming := live.DeepCopy(), incoming.DeepCopy()
 			versions := ownerRefServedVersions{schema.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "Parent"}: true}
-			merged := mergeOwnerReferences([]metav1.OwnerReference{unrelated, live}, []metav1.OwnerReference{incoming}, func(string) {}, versions)
+			merged, accepted := mergeOwnerReferences([]metav1.OwnerReference{unrelated, live}, []metav1.OwnerReference{incoming}, func(string) {}, versions)
+			assert.True(t, accepted)
 			require.Len(t, merged, 2)
 			assert.Equal(t, unrelated, merged[0])
 			assert.Equal(t, types.UID("parent-new"), merged[1].UID)
@@ -95,21 +96,125 @@ func TestOwnerRefMergeFieldPrecedence(t *testing.T) {
 			assert.Equal(t, tc.wantBlocking, merged[1].BlockOwnerDeletion)
 			assert.Equal(t, *originalLive, live)
 			assert.Equal(t, *originalIncoming, incoming)
-			assert.Equal(t, merged, mergeOwnerReferences(merged, []metav1.OwnerReference{incoming}, func(string) {}, versions), "retry merge must be idempotent")
+			remerged, accepted := mergeOwnerReferences(merged, []metav1.OwnerReference{incoming}, func(string) {}, versions)
+			assert.True(t, accepted)
+			assert.Equal(t, merged, remerged, "retry merge must be idempotent")
 		})
 	}
 }
 
-func TestOwnerRefMergeDemotesWithoutLosingLinksAndDeduplicates(t *testing.T) {
+func TestOwnerRefMergeSkipsLaterControllersAndDeduplicates(t *testing.T) {
 	first, second := newOwnerRef("a", "a"), newOwnerRef("b", "b")
 	first.Controller, second.Controller = ptr.To(true), ptr.To(true)
 	warnings := 0
-	merged := mergeOwnerReferences(nil, []metav1.OwnerReference{first, second, second}, func(string) { warnings++ }, nil)
-	require.Len(t, merged, 2)
-	assert.Equal(t, ptr.To(true), merged[0].Controller)
-	assert.Equal(t, ptr.To(false), merged[1].Controller)
-	assert.Equal(t, second.UID, merged[1].UID)
+	merged, accepted := mergeOwnerReferences(nil, []metav1.OwnerReference{first, second, second}, func(string) { warnings++ }, nil)
+	assert.True(t, accepted)
+	require.Equal(t, []metav1.OwnerReference{first}, merged)
 	assert.Equal(t, 2, warnings)
+	assert.Equal(t, ptr.To(true), second.Controller, "skipping must not mutate incoming flags")
+}
+
+func TestOwnerRefMergeSkipsConflictingControllersBeforeFieldPrecedence(t *testing.T) {
+	for _, mode := range []string{"new owner", "matching UID", "stale UID"} {
+		for _, mixed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/mixed=%t", mode, mixed), func(t *testing.T) {
+				controller := newOwnerRef("live-controller", "controller")
+				controller.Controller = ptr.To(true)
+				incoming := newOwnerRef("parent-new", "parent")
+				incoming.Controller, incoming.BlockOwnerDeletion = ptr.To(true), ptr.To(true)
+				live := []metav1.OwnerReference{controller}
+				if mode != "new owner" {
+					matching := *incoming.DeepCopy()
+					matching.Controller, matching.BlockOwnerDeletion = ptr.To(false), ptr.To(false)
+					matching.APIVersion = "example.io/v2"
+					if mode == "stale UID" {
+						matching.UID = "parent-stale"
+					}
+					live = append(live, matching)
+				}
+				refs := []metav1.OwnerReference{incoming}
+				want := ownerref.CopyReferences(live)
+				if mixed {
+					noncontrolling := newOwnerRef("other-new", "other")
+					refs = append(refs, noncontrolling)
+					want = append(want, noncontrolling)
+				}
+				originalLive, originalIncoming := ownerref.CopyReferences(live), ownerref.CopyReferences(refs)
+				warnings := []string{}
+				merged, accepted := mergeOwnerReferences(live, refs, func(message string) { warnings = append(warnings, message) }, nil)
+				assert.Equal(t, mixed, accepted)
+				assert.Equal(t, want, merged)
+				require.Len(t, warnings, 1)
+				assert.Contains(t, warnings[0], "skipping incoming controlling ownerReference")
+				assert.Contains(t, warnings[0], "parent")
+				assert.Contains(t, warnings[0], "controller")
+				assert.Equal(t, originalLive, live)
+				assert.Equal(t, originalIncoming, refs)
+				remerged, accepted := mergeOwnerReferences(merged, refs, func(string) {}, nil)
+				assert.Equal(t, mixed, accepted)
+				assert.Equal(t, merged, remerged, "retry merge must be idempotent")
+			})
+		}
+	}
+}
+
+func TestOwnerRefSinglePassSkippedControllersAndMixedReferences(t *testing.T) {
+	for _, mode := range []string{"skip all", "mixed", "mixed after conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			child := newOwnerRefChild()
+			controller := newOwnerRef("live-controller", "controller")
+			controller.Controller = ptr.To(true)
+			child.SetOwnerReferences([]metav1.OwnerReference{controller})
+			otherChild := newOwnerRefChild()
+			otherChild.SetName("child-1")
+			otherChild.SetUID("child-1-uid")
+			base := newOwnerRefRestoreClient(t, child, otherChild)
+			req := newOwnerRefRequest()
+			req.OwnerReferences[0].Controller, req.OwnerReferences[0].BlockOwnerDeletion = ptr.To(true), ptr.To(true)
+			if mode != "skip all" {
+				req.OwnerReferences = append(req.OwnerReferences, newOwnerRef("other-old", "other"))
+			}
+			otherReq := newOwnerRefRequest()
+			otherReq.Name, otherReq.RestoredUID = otherChild.GetName(), otherChild.GetUID()
+			state := newOwnerRefState(req, otherReq)
+			state.Register("other-old", ownerref.UIDMappingRecord{
+				LiveUID: "other-new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"}, APIVersion: "example.io/v1",
+				Name: "other", Namespace: "work", Scope: ownerref.ScopeNamespaced,
+			})
+			patches := 0
+			c := &ownerRefInterceptClient{Client: base, patch: func(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == child.GetName() {
+					patches++
+					if mode == "mixed after conflict" && patches == 1 {
+						return apierrors.NewConflict(schema.GroupResource{Resource: "children"}, obj.GetName(), fmt.Errorf("concurrent write"))
+					}
+				}
+				return base.Patch(ctx, obj, p, opts...)
+			}}
+			restore := newOwnerRefRestore()
+			warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, state)
+			require.True(t, errs.IsEmpty(), "%+v", errs)
+			require.Len(t, warnings.Namespaces["work"], 1, "skip warnings must be deduplicated across retries")
+			assert.Contains(t, warnings.Namespaces["work"][0], "skipping incoming controlling ownerReference")
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(child), child))
+			want := []metav1.OwnerReference{controller}
+			if mode == "skip all" {
+				assert.Zero(t, patches)
+				assert.Equal(t, 1, restore.Status.OwnerRefsRelinked, "only the other child must be counted")
+			} else {
+				want = append(want, newOwnerRef("other-new", "other"))
+				assert.Equal(t, 2, restore.Status.OwnerRefsRelinked, "count each acknowledged child patch once")
+				if mode == "mixed after conflict" {
+					assert.Equal(t, 2, patches)
+				} else {
+					assert.Equal(t, 1, patches)
+				}
+			}
+			assert.Equal(t, want, child.GetOwnerReferences())
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(otherChild), otherChild))
+			assert.Equal(t, []metav1.OwnerReference{newOwnerRef("parent-new", "parent")}, otherChild.GetOwnerReferences(), "other children must still be relinked")
+		})
+	}
 }
 
 func TestOwnerRefSinglePassConflictPreservesConcurrentChanges(t *testing.T) {
@@ -142,14 +247,13 @@ func TestOwnerRefSinglePassConflictPreservesConcurrentChanges(t *testing.T) {
 	warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, newOwnerRefState(req))
 	require.True(t, errs.IsEmpty(), "%+v", errs)
 	assert.False(t, warnings.IsEmpty())
-	assert.Equal(t, 2, calls)
+	assert.Equal(t, 1, calls, "no PATCH after the concurrent controller claims the child")
 	assert.Equal(t, 2, gets)
-	assert.Equal(t, 1, restore.Status.OwnerRefsRelinked)
+	assert.Zero(t, restore.Status.OwnerRefsRelinked)
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(child), child))
-	require.Len(t, child.GetOwnerReferences(), 2)
+	require.Len(t, child.GetOwnerReferences(), 1)
 	assert.Equal(t, ptr.To(true), child.GetOwnerReferences()[0].Controller)
-	assert.Equal(t, ptr.To(false), child.GetOwnerReferences()[1].Controller)
-	assert.Equal(t, types.UID("parent-new"), child.GetOwnerReferences()[1].UID)
+	assert.Equal(t, types.UID("live-owner"), child.GetOwnerReferences()[0].UID)
 	assert.Equal(t, "preserve", child.GetAnnotations()["concurrent"])
 	assert.Equal(t, "parent-old", child.Object["spec"].(map[string]any)["parentUID"])
 }

@@ -123,16 +123,19 @@ func ApplyOwnerRefRelinking(ctx context.Context, c client.Client, restore *veler
 		if len(req.OwnerReferences) == 0 {
 			continue
 		}
+		patched := false
 		err := ctx.Err()
 		if err == nil {
-			err = patchOwnerReferences(ctx, c, req, &warnings, versions)
+			patched, err = patchOwnerReferences(ctx, c, req, &warnings, versions)
 		}
 		if err != nil {
 			unfinished++
 			errs.Add(req.Namespace, fmt.Errorf("ownerReference relinking for %s %s/%s failed: %w", schema.GroupKind{Group: req.Group, Kind: req.Kind}, req.Namespace, req.Name, err))
 			continue
 		}
-		restore.Status.OwnerRefsRelinked++
+		if patched {
+			restore.Status.OwnerRefsRelinked++
+		}
 	}
 	if unfinished > 0 {
 		errs.AddVeleroError(fmt.Errorf("ownerReference relinking left %d child requests unfinished; no deferred retry is scheduled", unfinished))
@@ -168,9 +171,11 @@ func IsRetriableOwnerRefError(err error) bool {
 // use the resolved UID; a served live version and a live controlling owner win.
 // For the same UID, explicit live flags (including false) win, while incoming
 // flags fill nil values. A replaced UID uses incoming flags except that live
-// controller:true remains controlling. Conflicting incoming controllers demote.
-func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(string), versions ownerRefServedVersions) []metav1.OwnerReference {
-	merged := ownerref.CopyReferences(live)
+// controller:true remains controlling. Conflicting incoming controllers are
+// skipped before matching-entry fields are merged. accepted reports whether any
+// incoming reference was accepted, even if it already matches the live entry.
+func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(string), versions ownerRefServedVersions) (merged []metav1.OwnerReference, accepted bool) {
+	merged = ownerref.CopyReferences(live)
 	controller := ""
 	for _, ref := range merged {
 		if ref.Controller != nil && *ref.Controller {
@@ -186,6 +191,10 @@ func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(stri
 			continue
 		}
 		seen[identity] = true
+		if controller != "" && controller != identity && ref.Controller != nil && *ref.Controller {
+			warn(fmt.Sprintf("skipping incoming controlling ownerReference %s: controlling owner %s takes precedence", identity, controller))
+			continue
+		}
 		match := slices.IndexFunc(merged, func(current metav1.OwnerReference) bool {
 			return ownerIdentity(current) == identity
 		})
@@ -205,11 +214,6 @@ func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(stri
 				ref.Controller = current.Controller
 			}
 		}
-		if controller != "" && controller != identity && ref.Controller != nil && *ref.Controller {
-			controlling := false
-			ref.Controller = &controlling
-			warn(fmt.Sprintf("controlling owner %s takes precedence over incoming %s; demoting incoming controller flag", controller, identity))
-		}
 		if match >= 0 {
 			merged[match] = ref
 		} else {
@@ -218,18 +222,21 @@ func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(stri
 		if ref.Controller != nil && *ref.Controller {
 			controller = identity
 		}
+		accepted = true
 	}
-	return merged
+	return merged, accepted
 }
 
 // patchOwnerReferences uses client-go's DefaultBackoff: four GET/merge/PATCH
 // attempts, starting at 10ms with factor 5 and 10% jitter. Retry-After is a
 // minimum delay, but never extends the shared stage deadline. Forbidden is
 // permanent: ownership flags are never weakened in response to an API error.
-func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.OwnerPatchRequest, warnings *results.Result, versions ownerRefServedVersions) error {
+// patched is true only after an acknowledged successful PATCH; skipping all
+// incoming references completes the request without a write.
+func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.OwnerPatchRequest, warnings *results.Result, versions ownerRefServedVersions) (patched bool, err error) {
 	isNamespace := req.Group == "" && req.Kind == "Namespace"
 	if isNamespace && req.RestoredUID == "" {
-		return fmt.Errorf("missing created UID for namespace %s ownerReference relinking", req.Name)
+		return false, fmt.Errorf("missing created UID for namespace %s ownerReference relinking", req.Name)
 	}
 	seenWarnings := make(map[string]bool)
 	warn := func(message string) {
@@ -243,7 +250,7 @@ func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.Own
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		if attempt > 0 {
 			delay := backoff.Step()
@@ -254,12 +261,12 @@ func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.Own
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return ctx.Err()
+				return false, ctx.Err()
 			case <-timer.C:
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(schema.GroupVersionKind{Group: req.Group, Version: req.Version, Kind: req.Kind})
@@ -267,23 +274,26 @@ func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.Own
 		if lastErr == nil {
 			if obj.GetUID() != req.RestoredUID {
 				if isNamespace {
-					return fmt.Errorf("refusing to relink replacement namespace %s: originally created UID %s, current UID %s", req.Name, req.RestoredUID, obj.GetUID())
+					return false, fmt.Errorf("refusing to relink replacement namespace %s: originally created UID %s, current UID %s", req.Name, req.RestoredUID, obj.GetUID())
 				}
 				warn(fmt.Sprintf("relinking replacement child: originally created UID %s, current UID %s", req.RestoredUID, obj.GetUID()))
 			}
-			refs := mergeOwnerReferences(obj.GetOwnerReferences(), req.OwnerReferences, warn, versions)
+			refs, accepted := mergeOwnerReferences(obj.GetOwnerReferences(), req.OwnerReferences, warn, versions)
+			if !accepted {
+				return false, nil
+			}
 			payload, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": obj.GetResourceVersion(), "ownerReferences": refs}})
 			if err != nil {
-				return err
+				return false, err
 			}
 			lastErr = c.Patch(ctx, obj, client.RawPatch(types.MergePatchType, payload))
 		}
 		if lastErr == nil {
-			return nil
+			return true, nil
 		}
 		if !IsRetriableOwnerRefError(lastErr) {
-			return lastErr
+			return false, lastErr
 		}
 	}
-	return fmt.Errorf("retry limit reached after %d attempts: %w", attempts, lastErr)
+	return false, fmt.Errorf("retry limit reached after %d attempts: %w", attempts, lastErr)
 }
