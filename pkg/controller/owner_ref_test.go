@@ -68,7 +68,7 @@ func TestOwnerRefControllerFeatureGateAndOptInBaselines(t *testing.T) {
 	}{
 		{"disabled", false, "- group: example.io", "requires server feature"},
 		{"enabled", true, "- group: example.io", ""},
-		{"PVC baseline", true, "- kind: PersistentVolumeClaim", "per-restore opt-in"},
+		{"PVC baseline", true, "- kind: PersistentVolumeClaim", ""},
 		{"Namespace baseline", true, "- kind: Namespace", "per-restore opt-in"},
 		{"deferred section", true, "[", "invalid"},
 	} {
@@ -84,7 +84,7 @@ func TestOwnerRefControllerFeatureGateAndOptInBaselines(t *testing.T) {
 			require.NoError(t, c.Create(t.Context(), backup))
 			require.NoError(t, c.Create(t.Context(), location))
 			baseline := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ownerref.DefaultConfigMap, Namespace: "velero"}, Data: map[string]string{"inScope": tc.baseline}}
-			delta := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: map[string]string{"inScope": "- kind: PersistentVolumeClaim\n- kind: Namespace"}}
+			delta := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: map[string]string{"inScope": "- kind: Namespace"}}
 			require.NoError(t, c.Create(t.Context(), baseline))
 			require.NoError(t, c.Create(t.Context(), delta))
 			r := &restoreReconciler{ctx: t.Context(), namespace: "velero", kbClient: c, logger: velerotest.NewLogger()}
@@ -94,7 +94,7 @@ func TestOwnerRefControllerFeatureGateAndOptInBaselines(t *testing.T) {
 			if tc.expected == "" {
 				assert.Empty(t, restore.Status.ValidationErrors)
 				require.NotNil(t, info.ownerRefState)
-				assert.True(t, info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "PersistentVolumeClaim"}))
+				assert.Equal(t, tc.name == "PVC baseline", info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "PersistentVolumeClaim"}))
 				assert.True(t, info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "Namespace"}))
 			} else {
 				assert.Contains(t, fmt.Sprint(restore.Status.ValidationErrors), tc.expected)

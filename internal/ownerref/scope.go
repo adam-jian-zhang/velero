@@ -41,8 +41,8 @@ var DenyListGroupKinds = []schema.GroupKind{
 	{Group: "batch", Kind: "Job"},
 }
 
-// IsDeniedGroupKind checks the workload deny list, also used to filter PVC parents.
-// Namespace is deliberately absent: it can still own an included child.
+// IsDeniedGroupKind checks the workload child deny list.
+// Denied children can still supply parent UID mappings for included children.
 func IsDeniedGroupKind(gk schema.GroupKind) bool {
 	for _, denied := range DenyListGroupKinds {
 		if denied.Group == gk.Group && denied.Kind == gk.Kind {
@@ -89,9 +89,9 @@ func matchesScopeEntries(entries map[ScopeEntry]struct{}, gvk schema.GroupVersio
 	return exact || group
 }
 
-// MergeConfigMap validates a source before adding any of its entries. PVCs and Namespaces may
-// only be selected by a per-restore source, never by a server baseline. Per-restore
-// outOfScope entries override all inclusions without affecting parent UID registration.
+// MergeConfigMap validates a source before adding any of its entries. Namespace
+// children require per-restore selection; other allowed kinds can use either source.
+// Per-restore outOfScope entries override all inclusions without affecting parent UID registration.
 func (s *Scope) MergeConfigMap(cm *corev1api.ConfigMap, baseline bool) error {
 	for key := range cm.Data {
 		if key != InScopeConfigKey && key != OutOfScopeConfigKey {
@@ -116,9 +116,6 @@ func (s *Scope) MergeConfigMap(cm *corev1api.ConfigMap, baseline bool) error {
 		gk := schema.GroupKind{Group: entry.Group, Kind: entry.Kind}
 		if IsDeniedChildGroupKind(gk) {
 			return fmt.Errorf("%s entry %s is forbidden by the built-in child deny list", InScopeConfigKey, gk)
-		}
-		if baseline && entry.Group == "" && entry.Kind == "PersistentVolumeClaim" {
-			return fmt.Errorf("PersistentVolumeClaim requires explicit per-restore opt-in and cannot appear in a server baseline")
 		}
 		if baseline && entry.Group == "" && entry.Kind == "Namespace" {
 			return fmt.Errorf("namespace requires explicit per-restore opt-in and cannot appear in a server baseline")

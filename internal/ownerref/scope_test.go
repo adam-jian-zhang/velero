@@ -45,7 +45,7 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 		{"job denied", "- group: batch\n  kind: Job", false, true},
 		{"namespace baseline denied", "- kind: Namespace", true, true},
 		{"namespace per-restore allowed", "- group: ''\n  kind: Namespace", false, false},
-		{"pvc baseline denied", "- kind: PersistentVolumeClaim", true, true},
+		{"pvc baseline allowed", "- kind: PersistentVolumeClaim", true, false},
 		{"pvc delta", "- kind: PersistentVolumeClaim", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +110,7 @@ func TestLoadScopeOptionalBaselineRequiredDelta(t *testing.T) {
 	_, _, err = LoadScope(context.Background(), c, "velero", "", ref)
 	require.Error(t, err)
 	ref.Name = delta.Name
-	baseline.Data[InScopeConfigKey] = "- kind: PersistentVolumeClaim"
+	baseline.Data[InScopeConfigKey] = "- kind: Namespace"
 	require.NoError(t, c.Update(context.Background(), baseline))
 	_, _, err = LoadScope(context.Background(), c, "velero", "", ref)
 	require.ErrorContains(t, err, "baseline")
@@ -131,7 +131,11 @@ func TestScopeExclusionPrecedence(t *testing.T) {
 		{"group overrides both exact inclusions", "- group: example.io\n  kind: Child", "- group: example.io\n  kind: Child", "- group: example.io", schema.GroupVersionKind{Group: "example.io", Version: "v9", Kind: "Child"}, false},
 		{"unexcluded sibling", "- group: example.io", "", "- group: example.io\n  kind: Child", schema.GroupVersionKind{Group: "example.io", Kind: "Sibling"}, true},
 		{"unexcluded group", "- group: another.io", "", "- group: example.io", schema.GroupVersionKind{Group: "another.io", Kind: "Child"}, true},
-		{"PVC exclusion overrides opt in", "", "- kind: PersistentVolumeClaim", "- kind: PersistentVolumeClaim", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, false},
+		{"PVC exclusion overrides restore inclusion", "", "- kind: PersistentVolumeClaim", "- kind: PersistentVolumeClaim", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, false},
+		{"PVC baseline selected", "- kind: PersistentVolumeClaim", "", "", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, true},
+		{"PVC baseline excluded", "- kind: PersistentVolumeClaim", "", "- kind: PersistentVolumeClaim", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, false},
+		{"PVC default excluded", "", "", "", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, false},
+		{"PVC restore selected", "", "- kind: PersistentVolumeClaim", "", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, true},
 		{"denied exclusion allowed", "- group: apps", "", "- group: apps\n  kind: ReplicaSet", schema.GroupVersionKind{Group: "apps", Kind: "ReplicaSet"}, false},
 		{"deny list still wins", "- group: apps", "", "[]", schema.GroupVersionKind{Group: "apps", Kind: "ReplicaSet"}, false},
 		{"empty list preserves baseline", "- group: example.io", "", "[]", schema.GroupVersionKind{Group: "example.io", Kind: "Child"}, true},
@@ -206,9 +210,9 @@ func TestLoadScopeExclusionOnlyConfigMap(t *testing.T) {
 			assert.False(t, s.IsInScope(schema.GroupVersionKind{Group: "example.io", Kind: "Child"}))
 			assert.True(t, s.IsInScope(schema.GroupVersionKind{Group: "example.io", Kind: "Sibling"}))
 			// Per-restore exclusions cannot hide invalid baseline inclusions.
-			baseline.Data[InScopeConfigKey] = "- kind: PersistentVolumeClaim"
+			baseline.Data[InScopeConfigKey] = "- kind: Namespace"
 			require.NoError(t, c.Update(t.Context(), baseline))
-			delta.Data[OutOfScopeConfigKey] = "- kind: PersistentVolumeClaim"
+			delta.Data[OutOfScopeConfigKey] = "- kind: Namespace"
 			require.NoError(t, c.Update(t.Context(), delta))
 			_, _, err = LoadScope(t.Context(), c, "velero", baselineName, ref)
 			require.ErrorContains(t, err, "baseline")

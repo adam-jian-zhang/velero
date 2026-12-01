@@ -8,6 +8,8 @@ metadata:
   namespace: velero
 data:
   inScope: |
+    # Select PVCs here if they are not already included in the server baseline.
+    # Owner deletion can delete the PVC and backing storage, depending on reclaim policy.
     - group: ""
       kind: PersistentVolumeClaim
     # Opt in only when restoring Namespace ownership and its cascading deletion

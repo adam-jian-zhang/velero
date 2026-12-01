@@ -1,5 +1,5 @@
 # Apply in the Velero install namespace and enable server --features=OwnerRefRelink.
-# PVCs and Namespaces require separate, explicit per-restore inScope entries.
+# Only Namespace children require explicit per-restore inScope selection.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,3 +13,8 @@ data:
     - group: infrastructure.cluster.x-k8s.io
     - group: ipam.cluster.x-k8s.io
     - group: addons.cluster.x-k8s.io
+    # Optionally enable PVC ownership relinking for restores using this baseline.
+    # Owner deletion can delete the PVC and backing storage, depending on reclaim policy.
+    # Per-restore outOfScope can exclude PVCs again.
+    # - group: ""
+    #   kind: PersistentVolumeClaim
