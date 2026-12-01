@@ -1,4 +1,5 @@
-# Apply in the Velero install namespace and enable server --features=OwnerRefRelink.
+# Apply in the Velero install namespace to select children for ownerReference relinking.
+# No feature flag is required. An empty effective selection keeps relinking dormant.
 # Only Namespace children require explicit per-restore inScope selection.
 apiVersion: v1
 kind: ConfigMap

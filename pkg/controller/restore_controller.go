@@ -48,7 +48,6 @@ import (
 	"github.com/velero-io/velero/internal/volume"
 	api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/constant"
-	"github.com/velero-io/velero/pkg/features"
 	"github.com/velero-io/velero/pkg/itemoperation"
 	"github.com/velero-io/velero/pkg/label"
 	"github.com/velero-io/velero/pkg/metrics"
@@ -481,18 +480,14 @@ func (r *restoreReconciler) validateAndComplete(ctx context.Context, restore *ap
 		}
 	}
 
-	if !features.IsEnabled(api.OwnerRefRelinkFeatureFlag) {
-		if restore.Spec.OwnerRefConfigMap != nil {
-			restore.Status.ValidationErrors = append(restore.Status.ValidationErrors, "ownerRefConfigMap requires server feature flag OwnerRefRelink")
-		}
+	scope, warnings, err := ownerref.LoadScope(ctx, r.kbClient, r.namespace, r.ownerRefConfigMap, restore.Spec.OwnerRefConfigMap)
+	if err != nil {
+		restore.Status.ValidationErrors = append(restore.Status.ValidationErrors, err.Error())
 	} else {
-		scope, warnings, err := ownerref.LoadScope(ctx, r.kbClient, r.namespace, r.ownerRefConfigMap, restore.Spec.OwnerRefConfigMap)
-		if err != nil {
-			restore.Status.ValidationErrors = append(restore.Status.ValidationErrors, err.Error())
-		} else {
+		if scope != nil {
 			info.ownerRefState = ownerref.NewState(scope)
-			info.ownerRefWarnings = warnings
 		}
+		info.ownerRefWarnings = warnings
 	}
 	return info, resourceModifiers, restoreResPolicies
 }
@@ -701,6 +696,7 @@ func (r *restoreReconciler) runValidatedRestore(ctx context.Context, restore *ap
 		ResourceDeletionStatusTracker: kubeutil.NewResourceDeletionStatusTracker(),
 	}
 	restoreWarnings, restoreErrors := r.restorer.RestoreWithResolvers(restoreReq, actionsResolver, pluginManager)
+	restoreWarnings.Merge(&info.ownerRefWarnings)
 	if info.ownerRefState != nil {
 		parent := ctx
 		if parent == nil {
@@ -712,7 +708,6 @@ func (r *restoreReconciler) runValidatedRestore(ctx context.Context, restore *ap
 		patchCtx, cancel := pkgrestore.OwnerRefStageContext(parent, r.resourceTimeout)
 		warnings, errs := pkgrestore.ApplyOwnerRefRelinking(patchCtx, r.globalCrClient, restore, info.ownerRefState)
 		cancel()
-		restoreWarnings.Merge(&info.ownerRefWarnings)
 		restoreWarnings.Merge(&warnings)
 		restoreErrors.Merge(&errs)
 	}

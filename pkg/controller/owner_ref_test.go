@@ -43,7 +43,6 @@ import (
 	"github.com/velero-io/velero/internal/volume"
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
-	"github.com/velero-io/velero/pkg/features"
 	"github.com/velero-io/velero/pkg/itemoperation"
 	"github.com/velero-io/velero/pkg/itemoperationmap"
 	"github.com/velero-io/velero/pkg/metrics"
@@ -59,47 +58,67 @@ import (
 	"github.com/velero-io/velero/pkg/util/results"
 )
 
-func TestOwnerRefControllerFeatureGateAndOptInBaselines(t *testing.T) {
+func TestOwnerRefControllerConfigurationActivation(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		enabled  bool
-		baseline string
-		expected string
+		name, baselineName      string
+		baseline, delta         map[string]string
+		missingDelta            bool
+		wantActive, wantWarning bool
+		wantPVC, wantNamespace  bool
+		expected                string
 	}{
-		{"disabled", false, "- group: example.io", "requires server feature"},
-		{"enabled", true, "- group: example.io", ""},
-		{"PVC baseline", true, "- kind: PersistentVolumeClaim", ""},
-		{"Namespace baseline", true, "- kind: Namespace", "per-restore opt-in"},
-		{"deferred section", true, "[", "invalid"},
+		{name: "unconfigured"},
+		{name: "default baseline", baseline: map[string]string{"inScope": "- group: example.io"}, wantActive: true},
+		{name: "custom baseline", baselineName: "custom", baseline: map[string]string{"inScope": "- group: example.io"}, wantActive: true},
+		{name: "per-restore only", delta: map[string]string{"inScope": "- kind: Namespace"}, wantActive: true, wantNamespace: true},
+		{name: "combined", baseline: map[string]string{"inScope": "- kind: PersistentVolumeClaim"}, delta: map[string]string{"inScope": "- kind: Namespace"}, wantActive: true, wantPVC: true, wantNamespace: true},
+		{name: "PVC baseline", baseline: map[string]string{"inScope": "- kind: PersistentVolumeClaim"}, wantActive: true, wantPVC: true},
+		{name: "Namespace baseline", baseline: map[string]string{"inScope": "- kind: Namespace"}, expected: "per-restore opt-in"},
+		{name: "invalid baseline", baseline: map[string]string{"inScope": "["}, expected: "invalid"},
+		{name: "invalid per-restore", delta: map[string]string{"inScope": "["}, expected: "invalid"},
+		{name: "missing per-restore", missingDelta: true, expected: "load ownerRefConfigMap"},
+		{name: "empty baseline", baseline: map[string]string{}},
+		{name: "empty per-restore", delta: map[string]string{}},
+		{name: "all excluded", baseline: map[string]string{"inScope": "- group: example.io"}, delta: map[string]string{"outOfScope": "- group: example.io"}},
+		{name: "missing custom baseline", baselineName: "absent", wantWarning: true},
+		{name: "missing custom baseline with per-restore", baselineName: "absent", delta: map[string]string{"inScope": "- kind: Namespace"}, wantActive: true, wantWarning: true, wantNamespace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			features.NewFeatureFlagSet()
-			t.Cleanup(func() { features.NewFeatureFlagSet() })
-			if tc.enabled {
-				features.NewFeatureFlagSet(velerov1api.OwnerRefRelinkFeatureFlag)
-			}
 			c := velerotest.NewFakeControllerRuntimeClient(t)
 			backup := defaultBackup().StorageLocation("default").Phase(velerov1api.BackupPhaseCompleted).Result()
 			location := builder.ForBackupStorageLocation("velero", "default").Provider("cloud").Bucket("bucket").Phase(velerov1api.BackupStorageLocationPhaseAvailable).Result()
 			require.NoError(t, c.Create(t.Context(), backup))
 			require.NoError(t, c.Create(t.Context(), location))
-			baseline := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ownerref.DefaultConfigMap, Namespace: "velero"}, Data: map[string]string{"inScope": tc.baseline}}
-			delta := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: map[string]string{"inScope": "- kind: Namespace"}}
-			require.NoError(t, c.Create(t.Context(), baseline))
-			require.NoError(t, c.Create(t.Context(), delta))
-			r := &restoreReconciler{ctx: t.Context(), namespace: "velero", kbClient: c, logger: velerotest.NewLogger()}
+			baselineName := tc.baselineName
+			if baselineName == "" {
+				baselineName = ownerref.DefaultConfigMap
+			}
+			if tc.baseline != nil {
+				require.NoError(t, c.Create(t.Context(), &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: baselineName, Namespace: "velero"}, Data: tc.baseline}))
+			}
+			if tc.delta != nil {
+				require.NoError(t, c.Create(t.Context(), &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: tc.delta}))
+			}
+			r := &restoreReconciler{ctx: t.Context(), namespace: "velero", kbClient: c, logger: velerotest.NewLogger(), ownerRefConfigMap: tc.baselineName}
 			restore := builder.ForRestore("velero", "restore").Backup(backup.Name).Result()
-			restore.Spec.OwnerRefConfigMap = &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: delta.Name}
+			if tc.delta != nil || tc.missingDelta {
+				restore.Spec.OwnerRefConfigMap = &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: "delta"}
+			}
 			info, _, _ := r.validateAndComplete(t.Context(), restore)
-			if tc.expected == "" {
-				assert.Empty(t, restore.Status.ValidationErrors)
-				require.NotNil(t, info.ownerRefState)
-				assert.Equal(t, tc.name == "PVC baseline", info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "PersistentVolumeClaim"}))
-				assert.True(t, info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "Namespace"}))
-			} else {
+			if tc.expected != "" {
 				assert.Contains(t, fmt.Sprint(restore.Status.ValidationErrors), tc.expected)
 				assert.Nil(t, info.ownerRefState)
+				return
 			}
+			assert.Empty(t, restore.Status.ValidationErrors)
+			assert.Equal(t, tc.wantWarning, !info.ownerRefWarnings.IsEmpty())
+			if !tc.wantActive {
+				assert.Nil(t, info.ownerRefState, "dormant restores must not allocate UID registration state")
+				return
+			}
+			require.NotNil(t, info.ownerRefState)
+			assert.Equal(t, tc.wantPVC, info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "PersistentVolumeClaim"}))
+			assert.Equal(t, tc.wantNamespace, info.ownerRefState.Scope.IsInScope(schema.GroupVersionKind{Kind: "Namespace"}))
 		})
 	}
 }
@@ -122,10 +141,10 @@ func (r *ownerRefOperationRestorer) RestoreWithResolvers(req *pkgrestore.Request
 
 func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 	for _, async := range []bool{false, true} {
-		for _, failure := range []string{"", "forbidden", "exhausted", "deadline"} {
+		for _, failure := range []string{"", "forbidden", "exhausted", "deadline", "unconfigured", "empty selection", "missing baseline"} {
 			t.Run(fmt.Sprintf("async=%t/failure=%s", async, failure), func(t *testing.T) {
-				features.NewFeatureFlagSet(velerov1api.OwnerRefRelinkFeatureFlag)
-				t.Cleanup(func() { features.NewFeatureFlagSet() })
+				dormant := failure == "unconfigured" || failure == "empty selection" || failure == "missing baseline"
+				relinkFailed := !dormant && failure != ""
 				logger := velerotest.NewLogger()
 				c := velerotest.NewFakeControllerRuntimeClient(t)
 				backup := defaultBackup().StorageLocation("default").Phase(velerov1api.BackupPhaseCompleted).Result()
@@ -134,7 +153,14 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				restore.Spec.ItemOperationTimeout = metav1.Duration{Duration: time.Hour}
 				child := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: "work", UID: "child-live"}}
 				scope := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ownerref.DefaultConfigMap, Namespace: "velero"}, Data: map[string]string{"inScope": "- kind: ConfigMap"}}
-				for _, obj := range []client.Object{backup, location, restore, child, scope} {
+				if failure == "empty selection" {
+					scope.Data = nil
+				}
+				objects := []client.Object{backup, location, restore, child}
+				if !dormant || failure == "empty selection" {
+					objects = append(objects, scope)
+				}
+				for _, obj := range objects {
 					require.NoError(t, c.Create(t.Context(), obj))
 				}
 				patches := 0
@@ -200,20 +226,33 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 					timeout = 20 * time.Millisecond
 				}
 				r := NewRestoreReconciler(t.Context(), "velero", &ownerRefOperationRestorer{operations: operations, register: func(req *pkgrestore.Request) {
+					if dormant {
+						assert.Nil(t, req.OwnerRefRelink, "no UID map or child queue may be passed to a dormant restore")
+						return
+					}
+					require.NotNil(t, req.OwnerRefRelink)
 					req.OwnerRefRelink.Register("parent-backup", ownerref.UIDMappingRecord{LiveUID: "parent-live", GroupKind: schema.GroupKind{Kind: "ConfigMap"}, APIVersion: "v1", Name: "parent", Namespace: "work", Scope: ownerref.ScopeNamespaced})
 					req.OwnerRefRelink.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Namespace: "work", Name: child.Name, RestoredUID: child.UID, Scope: ownerref.ScopeNamespaced, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "parent", UID: "parent-backup"}}})
 				}}, c, logger, logrus.InfoLevel, factory, getter, metrics.NewServerMetrics(), logging.FormatText, time.Hour, time.Hour, false, api, timeout, "")
+				if failure == "missing baseline" {
+					r.ownerRefConfigMap = "absent"
+				}
 				key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)}
 				_, err := r.Reconcile(t.Context(), key)
 				require.NoError(t, err)
 				require.NoError(t, c.Get(t.Context(), key.NamespacedName, restore))
 				expectedErrors := 0
-				if failure != "" {
+				if relinkFailed {
 					expectedErrors = 2
 				}
 				assert.Equal(t, expectedErrors, restore.Status.Errors)
 				savedErrors := saved["errors"]
-				assert.Equal(t, failure == "", savedErrors.IsEmpty(), "%+v", saved)
+				assert.Equal(t, !relinkFailed, savedErrors.IsEmpty(), "%+v", saved)
+				savedWarnings := saved["warnings"]
+				assert.Equal(t, failure != "missing baseline", savedWarnings.IsEmpty(), "%+v", saved)
+				if dormant {
+					assert.Zero(t, patches, "dormant restores must never execute relinking PATCHes")
+				}
 				if failure == "" {
 					assert.Equal(t, 1, restore.Status.OwnerRefsRelinked)
 				} else {
@@ -221,13 +260,13 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				}
 				if async {
 					expectedPhase := velerov1api.RestorePhaseWaitingForPluginOperations
-					if failure != "" {
+					if relinkFailed {
 						expectedPhase = velerov1api.RestorePhaseWaitingForPluginOperationsPartiallyFailed
 					}
 					assert.Equal(t, expectedPhase, restore.Status.Phase)
 				} else {
 					expectedPhase := velerov1api.RestorePhaseFinalizing
-					if failure != "" {
+					if relinkFailed {
 						expectedPhase = velerov1api.RestorePhaseFinalizingPartiallyFailed
 					}
 					assert.Equal(t, expectedPhase, restore.Status.Phase)
@@ -244,7 +283,7 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				loaded := &velerov1api.Restore{}
 				require.NoError(t, c.Get(t.Context(), key.NamespacedName, loaded))
 				expectedFinal := velerov1api.RestorePhaseCompleted
-				if failure != "" {
+				if relinkFailed {
 					expectedFinal = velerov1api.RestorePhasePartiallyFailed
 				}
 				assert.Equal(t, expectedFinal, loaded.Status.Phase)

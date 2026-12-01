@@ -1,6 +1,7 @@
 # Per-restore additions and exclusions for ownerReference relinking.
 # Select with: velero restore create <name> --from-backup <backup> --owner-ref-restore-configmap restore-ownerrefs
-# Requires the server feature OwnerRefRelink. Do not use as a server baseline.
+# No feature flag is required. Relinking is active only with a nonempty effective selection.
+# Do not use as a server baseline: Namespace inclusion and outOfScope are per-restore only.
 apiVersion: v1
 kind: ConfigMap
 metadata:
