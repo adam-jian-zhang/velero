@@ -76,8 +76,6 @@ func resolveOwnerReferences(req ownerref.OwnerPatchRequest, records map[types.UI
 			reason = "parent missing or excluded from synchronous restore"
 		case err != nil || record.GroupKind != (schema.GroupKind{Group: gv.Group, Kind: ref.Kind}) || record.Name != ref.Name:
 			reason = "parent name or GroupKind changed"
-		case req.Kind == "PersistentVolumeClaim" && req.Group == "" && ownerref.IsDeniedGroupKind(record.GroupKind):
-			reason = "PVC parent is denied"
 		case (record.Scope != ownerref.ScopeNamespaced && record.Scope != ownerref.ScopeCluster) || (req.Scope != ownerref.ScopeNamespaced && req.Scope != ownerref.ScopeCluster):
 			reason = "owner or child scope is unknown"
 		case record.APIVersion == "":

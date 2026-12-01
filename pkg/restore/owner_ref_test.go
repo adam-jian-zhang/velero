@@ -383,7 +383,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 						}
 						require.Len(t, resolved, 1)
 						assert.Equal(t, records[ns.UID].LiveUID, resolved[0].UID)
-						// A PVC uses the workload parent filter, not the child deny list.
+						// Namespace parent eligibility is independent of Namespace child opt-in, including for PVCs.
 						pvc := req
 						pvc.Kind = "PersistentVolumeClaim"
 						require.True(t, scope.IsInScope(schema.GroupVersionKind{Version: "v1", Kind: pvc.Kind}))

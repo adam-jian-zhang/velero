@@ -25,9 +25,11 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -126,4 +128,70 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	require.NoError(t, c.Update(ctx, r))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
 	assert.Equal(t, 2, loaded.Status.OwnerRefsRelinked)
+
+	// This API-only case verifies PVC metadata relinking, not volume controller
+	// lifecycle behavior: envtest does not run those Kubernetes controllers.
+	t.Run("Pod-owned PVC", func(t *testing.T) {
+		pod := &corev1api.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-parent", Namespace: ns.Name},
+			Spec:       corev1api.PodSpec{Containers: []corev1api.Container{{Name: "app", Image: "test.invalid/app"}}},
+		}
+		require.NoError(t, c.Create(ctx, pod))
+		preservedRef := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: parent.Name, UID: parent.UID}
+		pvc := &corev1api.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "disk", Namespace: ns.Name, OwnerReferences: []metav1.OwnerReference{preservedRef}},
+			Spec: corev1api.PersistentVolumeClaimSpec{
+				AccessModes:      []corev1api.PersistentVolumeAccessMode{corev1api.ReadWriteOnce},
+				Resources:        corev1api.VolumeResourceRequirements{Requests: corev1api.ResourceList{corev1api.ResourceStorage: resource.MustParse("1Gi")}},
+				StorageClassName: ptr.To(""),
+			},
+		}
+		require.NoError(t, c.Create(ctx, pvc))
+		pvcScope := ownerref.NewScope()
+		require.NoError(t, pvcScope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- group: ''\n  kind: PersistentVolumeClaim"}}, true))
+		assert.True(t, pvcScope.IsInScope(corev1api.SchemeGroupVersion.WithKind("PersistentVolumeClaim")))
+		assert.False(t, pvcScope.IsInScope(corev1api.SchemeGroupVersion.WithKind("Pod")))
+		pvcState := ownerref.NewState(pvcScope)
+		pvcState.Enqueue(ownerref.OwnerPatchRequest{
+			Version: "v1", Kind: "PersistentVolumeClaim", Name: pvc.Name, Namespace: pvc.Namespace,
+			RestoredUID: pvc.UID, Scope: ownerref.ScopeNamespaced,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: "backup-pod", Controller: ptr.To(true)}},
+		})
+		pvcState.Register("backup-pod", ownerref.UIDMappingRecord{
+			LiveUID: pod.UID, GroupKind: schema.GroupKind{Kind: "Pod"}, APIVersion: "v1",
+			Name: pod.Name, Namespace: pod.Namespace, Scope: ownerref.ScopeNamespaced,
+		})
+		patches, conflicts := 0, 0
+		pvcClient := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			if patches == 1 {
+				concurrent := &corev1api.PersistentVolumeClaim{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), concurrent))
+				concurrent.Annotations = map[string]string{"concurrent": "preserved"}
+				require.NoError(t, c.Update(ctx, concurrent))
+			}
+			patchErr := c.Patch(ctx, obj, patch, opts...)
+			if apierrors.IsConflict(patchErr) {
+				conflicts++
+			}
+			return patchErr
+		}}
+		before := r.Status.OwnerRefsRelinked
+		warnings, errs := ApplyOwnerRefRelinking(ctx, pvcClient, r, pvcState)
+		require.True(t, warnings.IsEmpty(), "%+v", warnings)
+		require.True(t, errs.IsEmpty(), "%+v", errs)
+		assert.Equal(t, 2, patches)
+		assert.Equal(t, 1, conflicts)
+		assert.Equal(t, before+1, r.Status.OwnerRefsRelinked)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), pvc))
+		require.Len(t, pvc.OwnerReferences, 2)
+		assert.Equal(t, preservedRef, pvc.OwnerReferences[0])
+		assert.Equal(t, pod.UID, pvc.OwnerReferences[1].UID)
+		assert.Equal(t, ptr.To(true), pvc.OwnerReferences[1].Controller)
+		assert.Equal(t, "preserved", pvc.Annotations["concurrent"])
+		require.NoError(t, c.Update(ctx, r))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
+		assert.Equal(t, before+1, loaded.Status.OwnerRefsRelinked)
+	})
+
 }
