@@ -174,7 +174,7 @@ func (o *CreateOptions) BindFlags(flags *pflag.FlagSet) {
 
 	flags.BoolVarP(&o.Wait, "wait", "w", o.Wait, "Wait for the operation to complete.")
 
-	flags.StringVar(&o.OwnerRefConfigMap, "owner-ref-restore-configmap", "", "Additive ownerReference inScope ConfigMap; requires server feature OwnerRefRelink. PVCs require per-restore opt-in.")
+	flags.StringVar(&o.OwnerRefConfigMap, "owner-ref-restore-configmap", "", "Per-restore ownerReference inScope/outOfScope ConfigMap in the Velero namespace; combined with the server baseline. Namespace children require explicit per-restore inclusion.")
 	flags.StringVar(&o.ResourceModifierConfigMap, "resource-modifier-configmap", "", "Reference to the resource modifier configmap that restore will use")
 
 	flags.StringVar(&o.ResourcePoliciesConfigMap, "resource-policies-configmap", "", "Reference to the ConfigMap containing restore resource filter policies")

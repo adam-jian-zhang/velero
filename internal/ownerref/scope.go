@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -81,6 +82,17 @@ func (s *Scope) IsInScope(gvk schema.GroupVersionKind) bool {
 		return false
 	}
 	return !matchesScopeEntries(s.excludedEntries, gvk) && matchesScopeEntries(s.entries, gvk)
+}
+
+// hasEligibleChildren checks selection without discovery or scanning the backup.
+// A group wildcard remains eligible unless the entire group is excluded.
+func (s *Scope) hasEligibleChildren() bool {
+	for entry := range s.entries {
+		if s.IsInScope(schema.GroupVersionKind{Group: entry.Group, Kind: entry.Kind}) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesScopeEntries(entries map[ScopeEntry]struct{}, gvk schema.GroupVersionKind) bool {
@@ -146,22 +158,29 @@ func parseScopeEntries(value, section string) ([]ScopeEntry, error) {
 	return entries, nil
 }
 
-// LoadScope loads both sources in the Velero namespace. Missing baseline
-// storage is optional; readable invalid baseline content is always an error.
+// LoadScope loads configuration in the Velero namespace. An absent conventional
+// baseline is silent; other unavailable baselines produce warnings. Invalid content
+// and unavailable per-restore configuration are errors. A nil scope means no
+// children are eligible, so the caller must leave relinking dormant.
 func LoadScope(ctx context.Context, c client.Client, namespace, baseline string, ref *corev1api.TypedLocalObjectReference) (*Scope, results.Result, error) {
 	warnings := results.Result{}
 	if ref != nil && (ref.Name == "" || (ref.Kind != "" && ref.Kind != "ConfigMap") || (ref.APIGroup != nil && *ref.APIGroup != "")) {
 		return nil, warnings, fmt.Errorf("invalid ownerRefConfigMap reference: name must be set, kind must be ConfigMap and apiGroup must be empty")
 	}
-	if baseline == "" {
+	explicitBaseline := baseline != ""
+	if !explicitBaseline {
 		baseline = DefaultConfigMap
 	}
 	scope := NewScope()
 	cm := &corev1api.ConfigMap{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: baseline}, cm); err != nil {
-		warnings.AddVeleroError(fmt.Errorf("ownerReference baseline ConfigMap %s/%s unavailable; using an empty baseline: %w", namespace, baseline, err))
-	} else if err := scope.MergeConfigMap(cm, true); err != nil {
-		return nil, warnings, fmt.Errorf("invalid baseline ConfigMap %s: %w", baseline, err)
+		if explicitBaseline || !apierrors.IsNotFound(err) {
+			warnings.AddVeleroError(fmt.Errorf("ownerReference baseline ConfigMap %s/%s unavailable; using an empty baseline: %w", namespace, baseline, err))
+		}
+	} else {
+		if err := scope.MergeConfigMap(cm, true); err != nil {
+			return nil, warnings, fmt.Errorf("invalid baseline ConfigMap %s: %w", baseline, err)
+		}
 	}
 	if ref != nil {
 		cm = &corev1api.ConfigMap{}
@@ -171,6 +190,9 @@ func LoadScope(ctx context.Context, c client.Client, namespace, baseline string,
 		if err := scope.MergeConfigMap(cm, false); err != nil {
 			return nil, warnings, fmt.Errorf("invalid ownerRefConfigMap %s: %w", ref.Name, err)
 		}
+	}
+	if !scope.hasEligibleChildren() {
+		return nil, warnings, nil
 	}
 	return scope, warnings, nil
 }
