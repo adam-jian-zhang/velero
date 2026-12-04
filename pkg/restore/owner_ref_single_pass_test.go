@@ -42,7 +42,7 @@ import (
 func newOwnerRefRequest() ownerref.OwnerPatchRequest {
 	return ownerref.OwnerPatchRequest{
 		Group: "example.io", Version: "v1", Kind: "Child", Namespace: "work", Name: "child-0",
-		RestoredUID: "child-uid", Scope: ownerref.ScopeNamespaced,
+		RestoredUID:     "child-uid",
 		OwnerReferences: []metav1.OwnerReference{newOwnerRef("parent-old", "parent")},
 	}
 }
@@ -52,7 +52,7 @@ func newOwnerRefState(requests ...ownerref.OwnerPatchRequest) *ownerref.OwnerRef
 	state.Register("parent-old", ownerref.UIDMappingRecord{
 		LiveUID: "parent-new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"},
 		APIVersion: "example.io/v1", ServedAPIVersions: []string{"example.io/v1"},
-		Name: "parent", Namespace: "work", Scope: ownerref.ScopeNamespaced,
+		Name: "parent", Namespace: "work",
 	})
 	for _, req := range requests {
 		state.Enqueue(req)
@@ -252,7 +252,7 @@ func TestOwnerRefSinglePassSkippedControllersAndMixedReferences(t *testing.T) {
 			state := newOwnerRefState(req, otherReq)
 			state.Register("other-old", ownerref.UIDMappingRecord{
 				LiveUID: "other-new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"}, APIVersion: "example.io/v1",
-				Name: "other", Namespace: "work", Scope: ownerref.ScopeNamespaced,
+				Name: "other", Namespace: "work",
 			})
 			patches := 0
 			c := &ownerRefInterceptClient{Client: base, patch: func(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {

@@ -109,9 +109,9 @@ func (c *ownerRefInterceptClient) Create(ctx context.Context, obj client.Object,
 	return c.Client.Create(ctx, obj, opts...)
 }
 
-func TestOwnerRefResolutionScopeIdentityAndPartialOwners(t *testing.T) {
-	req := ownerref.OwnerPatchRequest{Group: "example.io", Kind: "Child", Namespace: "work", Name: "child", Scope: ownerref.ScopeNamespaced, OwnerReferences: []metav1.OwnerReference{newOwnerRef("old", "parent"), newOwnerRef("missing", "excluded")}}
-	valid := ownerref.UIDMappingRecord{LiveUID: "new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"}, APIVersion: "example.io/v1", Name: "parent", Namespace: "work", Scope: ownerref.ScopeNamespaced}
+func TestOwnerRefResolutionIdentityAndPartialOwners(t *testing.T) {
+	req := ownerref.OwnerPatchRequest{Group: "example.io", Kind: "Child", Namespace: "work", Name: "child", OwnerReferences: []metav1.OwnerReference{newOwnerRef("old", "parent"), newOwnerRef("missing", "excluded")}}
+	valid := ownerref.UIDMappingRecord{LiveUID: "new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"}, APIVersion: "example.io/v1", Name: "parent", Namespace: "work"}
 	for _, tc := range []struct {
 		name     string
 		alter    func(*ownerref.UIDMappingRecord)
@@ -121,8 +121,6 @@ func TestOwnerRefResolutionScopeIdentityAndPartialOwners(t *testing.T) {
 		{"rename", func(r *ownerref.UIDMappingRecord) { r.Name = "renamed" }, 0},
 		{"kind change", func(r *ownerref.UIDMappingRecord) { r.GroupKind.Kind = "Other" }, 0},
 		{"namespace change", func(r *ownerref.UIDMappingRecord) { r.Namespace = "other" }, 0},
-		{"unknown", func(r *ownerref.UIDMappingRecord) { r.Scope = ownerref.ScopeUnknown }, 0},
-		{"cluster parent", func(r *ownerref.UIDMappingRecord) { r.Scope = ownerref.ScopeCluster; r.Namespace = "" }, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := valid
@@ -136,7 +134,7 @@ func TestOwnerRefResolutionScopeIdentityAndPartialOwners(t *testing.T) {
 			}
 		})
 	}
-	req.Scope = ownerref.ScopeCluster
+	req.Group, req.Kind, req.Namespace = "", "Namespace", ""
 	warnings := results.Result{}
 	assert.Empty(t, resolveOwnerReferences(req, map[types.UID]ownerref.UIDMappingRecord{"old": valid}, &warnings))
 }
@@ -150,6 +148,7 @@ func TestOwnerRefEarlyRegistrationAndExistingParentOnly(t *testing.T) {
 	backup.SetUID("backup-child")
 	backup.SetOwnerReferences([]metav1.OwnerReference{newOwnerRef("parent-old", "parent")})
 	live := newOwnerRefChild()
+	live.SetNamespace("destination")
 	ctx.registerOwnerRefObject(backup, live, live.GroupVersionKind(), true)
 	parentBackup := newOwnerRefChild()
 	parentBackup.SetUID("parent-old")
@@ -157,12 +156,20 @@ func TestOwnerRefEarlyRegistrationAndExistingParentOnly(t *testing.T) {
 	parent.SetUID("parent-live")
 	parent.SetName("parent")
 	parent.SetKind("Parent")
+	parent.SetNamespace("destination")
 	ctx.registerOwnerRefObject(parentBackup, parent, parent.GroupVersionKind(), false)
 	records, queue := state.Complete()
 	require.Len(t, queue, 1)
 	assert.Equal(t, live.GetUID(), queue[0].RestoredUID)
 	assert.Equal(t, parent.GetUID(), records["parent-old"].LiveUID)
-	assert.Equal(t, ownerref.ScopeUnknown, records["parent-old"].Scope)
+	assert.Equal(t, "destination", queue[0].Namespace)
+	assert.Equal(t, "destination", records["parent-old"].Namespace)
+	assert.NotEqual(t, parentBackup.GetNamespace(), records["parent-old"].Namespace)
+	warnings := results.Result{}
+	resolved := resolveOwnerReferences(queue[0], records, &warnings)
+	require.Len(t, resolved, 1, "registration must work without a discovery helper")
+	assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+	assert.Equal(t, parent.GetUID(), resolved[0].UID)
 	assert.Equal(t, types.UID("parent-old"), backup.GetOwnerReferences()[0].UID)
 }
 
@@ -210,7 +217,7 @@ func TestOwnerRefItemLoopRegistersSynchronousAdditionalParents(t *testing.T) {
 			records, queue := state.Complete()
 			require.Len(t, queue, 1)
 			require.Contains(t, records, types.UID("parent-old"))
-			assert.Equal(t, ownerref.ScopeNamespaced, records["parent-old"].Scope)
+			assert.Equal(t, targetNamespace, records["parent-old"].Namespace)
 			assert.Equal(t, types.UID("created-parent"), records["parent-old"].LiveUID)
 			assert.Equal(t, targetNamespace, records["parent-old"].Namespace)
 			assert.Equal(t, targetNamespace, queue[0].Namespace)
@@ -353,7 +360,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 					assert.NotContains(t, records, ns.UID)
 				} else {
 					require.Contains(t, records, ns.UID)
-					assert.Equal(t, ownerref.ScopeCluster, records[ns.UID].Scope)
+					assert.Empty(t, records[ns.UID].Namespace)
 					assert.NotEqual(t, ns.UID, records[ns.UID].LiveUID)
 					if existing {
 						assert.Equal(t, types.UID("existing-namespace"), records[ns.UID].LiveUID)
@@ -369,7 +376,6 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 						assert.Equal(t, targetName, req.Name)
 						assert.Empty(t, req.Namespace)
 						assert.Equal(t, types.UID("created-"+targetName), req.RestoredUID)
-						assert.Equal(t, ownerref.ScopeCluster, req.Scope)
 						assert.Equal(t, ns.OwnerReferences, req.OwnerReferences)
 						if rootRecord, ok := records[root.UID]; ok {
 							nsWarnings := results.Result{}
@@ -411,5 +417,71 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestOwnerRefNamespaceValidationAndPatchCounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, parentNamespace, childNamespace string
+		wantPatch, mixed                      bool
+	}{
+		{name: "same namespace", parentNamespace: "work", childNamespace: "work", wantPatch: true},
+		{name: "different namespaces", parentNamespace: "other", childNamespace: "work"},
+		{name: "cluster parent namespaced child", childNamespace: "work", wantPatch: true},
+		{name: "cluster parent cluster child", wantPatch: true},
+		{name: "namespaced parent cluster child", parentNamespace: "work"},
+		{name: "mixed valid and invalid owners", parentNamespace: "other", childNamespace: "work", wantPatch: true, mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var child client.Object = &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: tc.childNamespace, UID: "child-live"}}
+			childKind := "ConfigMap"
+			if tc.childNamespace == "" {
+				child = &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "child", UID: "child-live"}}
+				childKind = "Namespace"
+			}
+			liveRef := metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "live-owner", UID: "live-owner-uid"}
+			child.SetOwnerReferences([]metav1.OwnerReference{liveRef})
+			base := newOwnerRefRestoreClient(t, child)
+			patches := 0
+			c := &ownerRefInterceptClient{Client: base, patch: func(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				patches++
+				return base.Patch(ctx, obj, p, opts...)
+			}}
+			parentKind := "ConfigMap"
+			if tc.parentNamespace == "" {
+				parentKind = "Namespace"
+			}
+			incoming := metav1.OwnerReference{APIVersion: "v1", Kind: parentKind, Name: "parent", UID: "parent-backup"}
+			state := ownerref.NewState(ownerref.NewScope())
+			state.Register(incoming.UID, ownerref.UIDMappingRecord{
+				LiveUID: "parent-live", GroupKind: schema.GroupKind{Kind: parentKind}, APIVersion: "v1",
+				Name: incoming.Name, Namespace: tc.parentNamespace,
+			})
+			refs := []metav1.OwnerReference{incoming}
+			wantRefs := []metav1.OwnerReference{liveRef}
+			if tc.mixed {
+				refs = append(refs, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-backup"})
+				state.Register("root-backup", ownerref.UIDMappingRecord{LiveUID: "root-live", GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: "root"})
+				wantRefs = append(wantRefs, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-live"})
+			} else if tc.wantPatch {
+				accepted := incoming
+				accepted.UID = "parent-live"
+				wantRefs = append(wantRefs, accepted)
+			}
+			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: childKind, Name: child.GetName(), Namespace: child.GetNamespace(), RestoredUID: child.GetUID(), OwnerReferences: refs})
+			r := newOwnerRefRestore()
+			warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, r, state)
+			require.True(t, errs.IsEmpty(), "%+v", errs)
+			assert.Equal(t, !tc.wantPatch || tc.mixed, !warnings.IsEmpty())
+			if tc.wantPatch {
+				assert.Equal(t, 1, patches)
+				assert.Equal(t, 1, r.Status.OwnerRefsRelinked)
+			} else {
+				assert.Zero(t, patches)
+				assert.Zero(t, r.Status.OwnerRefsRelinked)
+			}
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(child), child))
+			assert.Equal(t, wantRefs, child.GetOwnerReferences())
+		})
 	}
 }

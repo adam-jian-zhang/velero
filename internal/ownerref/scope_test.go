@@ -387,7 +387,7 @@ func TestRegistryCompletionAndConcurrentRegistration(t *testing.T) {
 	for i := range 100 {
 		wg.Go(func() {
 			uid := types.UID(strconv.Itoa(i))
-			s.Register(uid, UIDMappingRecord{LiveUID: uid, Name: "parent", Scope: ScopeNamespaced})
+			s.Register(uid, UIDMappingRecord{LiveUID: uid, Name: "parent"})
 			s.Enqueue(OwnerPatchRequest{Name: string(uid)})
 		})
 	}

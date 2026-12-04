@@ -27,15 +27,6 @@ import (
 // DefaultRelinkTimeout bounds one restore's entire ownerReference relinking stage.
 const DefaultRelinkTimeout = 10 * time.Minute
 
-// ResourceScope distinguishes discovery failure from a known resource scope.
-type ResourceScope uint8
-
-const (
-	ScopeUnknown ResourceScope = iota
-	ScopeNamespaced
-	ScopeCluster
-)
-
 type UIDMappingRecord struct {
 	LiveUID   types.UID
 	GroupKind schema.GroupKind
@@ -44,18 +35,16 @@ type UIDMappingRecord struct {
 	// ServedAPIVersions is a discovery snapshot, not a list of parent instances.
 	ServedAPIVersions []string
 	Name              string
-	Namespace         string
-	Scope             ResourceScope
+	Namespace         string // Observed target namespace; empty means cluster-scoped.
 }
 
 type OwnerPatchRequest struct {
 	Group           string
 	Version         string
 	Kind            string
-	Namespace       string
+	Namespace       string // Captured from the successful child Create response.
 	Name            string
 	RestoredUID     types.UID
-	Scope           ResourceScope
 	OwnerReferences []metav1.OwnerReference
 }
 

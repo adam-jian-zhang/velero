@@ -28,8 +28,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -66,11 +68,11 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	state := ownerref.NewState(ownerref.NewScope())
 	state.Register("backup-parent", ownerref.UIDMappingRecord{
 		LiveUID: parent.UID, GroupKind: schema.GroupKind{Kind: "ConfigMap"}, APIVersion: "v1",
-		Name: parent.Name, Namespace: parent.Namespace, Scope: ownerref.ScopeNamespaced,
+		Name: parent.Name, Namespace: parent.Namespace,
 	})
 	state.Enqueue(ownerref.OwnerPatchRequest{
 		Version: "v1", Kind: "ConfigMap", Name: child.Name, Namespace: child.Namespace,
-		RestoredUID: child.UID, Scope: ownerref.ScopeNamespaced,
+		RestoredUID:     child.UID,
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: parent.Name, UID: "backup-parent"}},
 	})
 	require.NoError(t, c.Create(ctx, r))
@@ -102,10 +104,10 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	originalLiveRef := ns.OwnerReferences[0]
 	namespaceState := ownerref.NewState(ownerref.NewScope())
 	namespaceState.Enqueue(ownerref.OwnerPatchRequest{
-		Version: "v1", Kind: "Namespace", Name: ns.Name, RestoredUID: ns.UID, Scope: ownerref.ScopeCluster,
+		Version: "v1", Kind: "Namespace", Name: ns.Name, RestoredUID: ns.UID,
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: "backup-root"}},
 	})
-	namespaceState.Register("backup-root", ownerref.UIDMappingRecord{LiveUID: root.UID, GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: root.Name, Scope: ownerref.ScopeCluster})
+	namespaceState.Register("backup-root", ownerref.UIDMappingRecord{LiveUID: root.UID, GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: root.Name})
 	namespacePatches := 0
 	intercept := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 		namespacePatches++
@@ -158,12 +160,12 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 		jobState := ownerref.NewState(jobScope)
 		jobState.Enqueue(ownerref.OwnerPatchRequest{
 			Group: "batch", Version: "v1", Kind: "Job", Name: job.Name, Namespace: job.Namespace,
-			RestoredUID: job.UID, Scope: ownerref.ScopeNamespaced,
+			RestoredUID:     job.UID,
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: cronJob.Name, UID: "backup-cronjob", Controller: ptr.To(true)}},
 		})
 		jobState.Register("backup-cronjob", ownerref.UIDMappingRecord{
 			LiveUID: cronJob.UID, GroupKind: schema.GroupKind{Group: "batch", Kind: "CronJob"}, APIVersion: "batch/v1",
-			Name: cronJob.Name, Namespace: cronJob.Namespace, Scope: ownerref.ScopeNamespaced,
+			Name: cronJob.Name, Namespace: cronJob.Namespace,
 		})
 		patches, conflicts := 0, 0
 		jobClient := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -223,12 +225,12 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 		pvcState := ownerref.NewState(pvcScope)
 		pvcState.Enqueue(ownerref.OwnerPatchRequest{
 			Version: "v1", Kind: "PersistentVolumeClaim", Name: pvc.Name, Namespace: pvc.Namespace,
-			RestoredUID: pvc.UID, Scope: ownerref.ScopeNamespaced,
+			RestoredUID:     pvc.UID,
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: "backup-pod", Controller: ptr.To(true)}},
 		})
 		pvcState.Register("backup-pod", ownerref.UIDMappingRecord{
 			LiveUID: pod.UID, GroupKind: schema.GroupKind{Kind: "Pod"}, APIVersion: "v1",
-			Name: pod.Name, Namespace: pod.Namespace, Scope: ownerref.ScopeNamespaced,
+			Name: pod.Name, Namespace: pod.Namespace,
 		})
 		patches, conflicts := 0, 0
 		pvcClient := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -261,6 +263,100 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 		require.NoError(t, c.Update(ctx, r))
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
 		assert.Equal(t, before+1, loaded.Status.OwnerRefsRelinked)
+	})
+
+	t.Run("namespace validation from observed metadata", func(t *testing.T) {
+		typed, err := kubernetes.NewForConfig(config)
+		require.NoError(t, err)
+		// The typed client supplies the request namespace; the submitted object omits it.
+		parentInput := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "scope-parent"}}
+		parent, err := typed.CoreV1().ConfigMaps(ns.Name).Create(ctx, parentInput, metav1.CreateOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, parentInput.Namespace)
+		assert.Equal(t, ns.Name, parent.Namespace)
+		otherNS := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ownerref-scope-other"}}
+		require.NoError(t, c.Create(ctx, otherNS))
+		for _, tc := range []struct {
+			name, childNamespace     string
+			clusterParent, wantPatch bool
+		}{
+			{name: "same-ns", childNamespace: ns.Name, wantPatch: true},
+			{name: "cross-ns", childNamespace: otherNS.Name},
+			{name: "cluster-to-ns", childNamespace: ns.Name, clusterParent: true, wantPatch: true},
+			{name: "cluster-to-cluster", clusterParent: true, wantPatch: true},
+			{name: "ns-to-cluster"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				preserved := metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: liveOwner.Name, UID: liveOwner.UID}
+				metadata := metav1.ObjectMeta{Name: "ownerref-scope-" + tc.name, OwnerReferences: []metav1.OwnerReference{preserved}}
+				var child, owner client.Object
+				childKind, ownerKind := "ConfigMap", "ConfigMap"
+				if tc.childNamespace == "" {
+					childKind = "Namespace"
+					child = &corev1api.Namespace{ObjectMeta: metadata}
+					require.NoError(t, c.Create(ctx, child))
+				} else {
+					child, err = typed.CoreV1().ConfigMaps(tc.childNamespace).Create(ctx, &corev1api.ConfigMap{ObjectMeta: metadata}, metav1.CreateOptions{})
+					require.NoError(t, err)
+				}
+				assert.Equal(t, tc.childNamespace, child.GetNamespace())
+				owner = parent
+				if tc.clusterParent {
+					owner, ownerKind = root, "Namespace"
+				}
+				toUnstructured := func(obj client.Object, kind string) *unstructured.Unstructured {
+					content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+					require.NoError(t, err)
+					u := &unstructured.Unstructured{Object: content}
+					u.SetGroupVersionKind(corev1api.SchemeGroupVersion.WithKind(kind))
+					return u
+				}
+				childLive, parentLive := toUnstructured(child, childKind), toUnstructured(owner, ownerKind)
+				childBackup, parentBackup := childLive.DeepCopy(), parentLive.DeepCopy()
+				childBackup.SetUID("backup-child")
+				parentBackup.SetUID("backup-parent")
+				if tc.childNamespace != "" {
+					childBackup.SetNamespace("backup-source")
+				}
+				if !tc.clusterParent {
+					parentBackup.SetNamespace("backup-source")
+				}
+				ref := metav1.OwnerReference{APIVersion: "v1", Kind: ownerKind, Name: owner.GetName(), UID: parentBackup.GetUID()}
+				childBackup.SetOwnerReferences([]metav1.OwnerReference{ref})
+				scope := ownerref.NewScope()
+				require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: ConfigMap\n- kind: Namespace"}}, false))
+				state := ownerref.NewState(scope)
+				registration := &restoreContext{ownerRefRelink: state, kbClient: c}
+				// No scope discovery helper is supplied. Resolve only after the parent is registered.
+				registration.registerOwnerRefObject(childBackup, childLive, childLive.GroupVersionKind(), true)
+				registration.registerOwnerRefObject(parentBackup, parentLive, parentLive.GroupVersionKind(), false)
+				patches := 0
+				api := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					patches++
+					return c.Patch(ctx, obj, patch, opts...)
+				}}
+				before := r.Status.OwnerRefsRelinked
+				warnings, errs := ApplyOwnerRefRelinking(ctx, api, r, state)
+				require.True(t, errs.IsEmpty(), "%+v", errs)
+				wantRefs := []metav1.OwnerReference{preserved}
+				if tc.wantPatch {
+					assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+					assert.Equal(t, 1, patches)
+					assert.Equal(t, before+1, r.Status.OwnerRefsRelinked)
+					ref.UID = owner.GetUID()
+					wantRefs = append(wantRefs, ref)
+				} else {
+					assert.False(t, warnings.IsEmpty())
+					assert.Zero(t, patches)
+					assert.Equal(t, before, r.Status.OwnerRefsRelinked)
+				}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), child))
+				assert.Equal(t, wantRefs, child.GetOwnerReferences())
+				require.NoError(t, c.Update(ctx, r))
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
+				assert.Equal(t, r.Status.OwnerRefsRelinked, loaded.Status.OwnerRefsRelinked)
+			})
+		}
 	})
 
 }
