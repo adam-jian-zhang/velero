@@ -19,6 +19,7 @@ package server
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sirupsen/logrus"
@@ -190,35 +191,40 @@ func TestNewCommand(t *testing.T) {
 }
 
 func Test_newServer(t *testing.T) {
+	relinkTimeout := config.GetDefaultConfig().OwnerRefRelinkTimeout
 	factory := &mocks.Factory{}
 	logger := logrus.New()
 
 	// invalid uploader type
 	_, err := newServer(factory, &config.Config{
-		UploaderType: "invalid",
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          "invalid",
 	}, logger)
 	require.Error(t, err)
 
 	// invalid clientQPS
 	_, err = newServer(factory, &config.Config{
-		UploaderType: uploader.KopiaType,
-		ClientQPS:    -1,
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          uploader.KopiaType,
+		ClientQPS:             -1,
 	}, logger)
 	require.Error(t, err)
 
 	// invalid clientQPS Kopia uploader
 	_, err = newServer(factory, &config.Config{
-		UploaderType: uploader.KopiaType,
-		ClientQPS:    -1,
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          uploader.KopiaType,
+		ClientQPS:             -1,
 	}, logger)
 	require.Error(t, err)
 
 	// invalid clientBurst
 	factory.On("SetClientQPS", mock.Anything).Return()
 	_, err = newServer(factory, &config.Config{
-		UploaderType: uploader.KopiaType,
-		ClientQPS:    1,
-		ClientBurst:  -1,
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          uploader.KopiaType,
+		ClientQPS:             1,
+		ClientBurst:           -1,
 	}, logger)
 	require.Error(t, err)
 
@@ -226,10 +232,11 @@ func Test_newServer(t *testing.T) {
 	factory.On("SetClientQPS", mock.Anything).Return().
 		On("SetClientBurst", mock.Anything).Return()
 	_, err = newServer(factory, &config.Config{
-		UploaderType:   uploader.KopiaType,
-		ClientQPS:      1,
-		ClientBurst:    1,
-		ClientPageSize: -1,
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          uploader.KopiaType,
+		ClientQPS:             1,
+		ClientBurst:           1,
+		ClientPageSize:        -1,
 	}, logger)
 	require.Error(t, err)
 
@@ -240,10 +247,11 @@ func Test_newServer(t *testing.T) {
 		On("Client").Return(nil, nil).
 		On("DynamicClient").Return(nil, errors.New("error"))
 	_, err = newServer(factory, &config.Config{
-		UploaderType:   uploader.KopiaType,
-		ClientQPS:      1,
-		ClientBurst:    1,
-		ClientPageSize: 100,
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          uploader.KopiaType,
+		ClientQPS:             1,
+		ClientBurst:           1,
+		ClientPageSize:        100,
 	}, logger)
 	require.Error(t, err)
 
@@ -254,8 +262,9 @@ func Test_newServer(t *testing.T) {
 		On("Client").Return(nil, nil).
 		On("DynamicClient").Return(nil, errors.New("error"))
 	_, err = newServer(factory, &config.Config{
-		UploaderType:     uploader.KopiaType,
-		BackupRepoConfig: "invalid",
+		OwnerRefRelinkTimeout: relinkTimeout,
+		UploaderType:          uploader.KopiaType,
+		BackupRepoConfig:      "invalid",
 	}, logger)
 	require.Error(t, err)
 
@@ -263,10 +272,25 @@ func Test_newServer(t *testing.T) {
 		On("Client").Return(nil, nil).
 		On("DynamicClient").Return(nil, errors.New("error"))
 	_, err = newServer(factory, &config.Config{
+		OwnerRefRelinkTimeout:    relinkTimeout,
 		UploaderType:             uploader.KopiaType,
 		RepoMaintenanceJobConfig: "invalid",
 	}, logger)
 	require.Error(t, err)
+}
+
+func TestNewServerRejectsNonpositiveOwnerRefRelinkTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			cfg := config.GetDefaultConfig()
+			cfg.OwnerRefRelinkTimeout = timeout
+			factory := &mocks.Factory{}
+			s, err := newServer(factory, cfg, logrus.New())
+			require.EqualError(t, err, "owner-ref-relink-timeout must be positive")
+			assert.Nil(t, s)
+			assert.Empty(t, factory.Calls, "invalid timeout must fail before client or external initialization")
+		})
+	}
 }
 
 func Test_namespaceExists(t *testing.T) {

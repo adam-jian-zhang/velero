@@ -165,6 +165,9 @@ type server struct {
 }
 
 func newServer(f client.Factory, config *config.Config, logger *logrus.Logger) (*server, error) {
+	if config.OwnerRefRelinkTimeout <= 0 {
+		return nil, errors.New("owner-ref-relink-timeout must be positive")
+	}
 	if msg, err := uploader.ValidateUploaderType(config.UploaderType); err != nil {
 		return nil, err
 	} else if msg != "" {
@@ -884,6 +887,7 @@ func (s *server) runControllers(defaultVolumeSnapshotLocations map[string]string
 			s.config.DisableInformerCache,
 			s.crClient,
 			s.config.ResourceTimeout,
+			s.config.OwnerRefRelinkTimeout,
 			s.config.DefaultResourceModifierConfigMap,
 			s.config.OwnerRefConfigMap,
 		)

@@ -1,4 +1,6 @@
-# Apply in the Velero install namespace to select children for ownerReference relinking.
+# Apply in the Velero install namespace, then select this baseline with the server flag:
+# --owner-ref-configmap=velero-ownerref-config
+# The ConfigMap name has no special meaning; applying it alone does not activate relinking.
 # No feature flag is required. An empty effective selection keeps relinking dormant.
 # Only Namespace children require explicit per-restore inScope selection.
 apiVersion: v1

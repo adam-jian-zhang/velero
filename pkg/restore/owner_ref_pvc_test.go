@@ -145,7 +145,7 @@ func TestOwnerRefPVCParentResolutionIndependentOfChildDenyList(t *testing.T) {
 			liveParent := backupParent.DeepCopy()
 			liveParent.SetUID("live-parent")
 			liveParent.SetOwnerReferences(nil)
-			// Register the parent after its dependent, even when denied as a child.
+			// Register the parent after its dependent, regardless of child selection or denial.
 			ctx.registerOwnerRefObject(backupParent, liveParent, parent, true)
 			records, queue := state.Complete()
 			require.Len(t, queue, 1, "parent child-denial/selection must not prevent parent registration")

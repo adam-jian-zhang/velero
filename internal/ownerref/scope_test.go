@@ -46,7 +46,13 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 		{"malformed", "[", false, true},
 		{"unknown field", "- group: apps\n  version: v1", false, true},
 		{"pod denied", "- kind: Pod", false, true},
-		{"job denied", "- group: batch\n  kind: Job", false, true},
+		{"pod baseline denied", "- kind: Pod", true, true},
+		{"replica set denied", "- group: apps\n  kind: ReplicaSet", false, true},
+		{"replica set baseline denied", "- group: apps\n  kind: ReplicaSet", true, true},
+		{"replication controller denied", "- kind: ReplicationController", false, true},
+		{"replication controller baseline denied", "- kind: ReplicationController", true, true},
+		{"job baseline allowed", "- group: batch\n  kind: Job", true, false},
+		{"job per-restore allowed", "- group: batch\n  kind: Job", false, false},
 		{"namespace baseline denied", "- kind: Namespace", true, true},
 		{"namespace per-restore allowed", "- group: ''\n  kind: Namespace", false, false},
 		{"pvc baseline allowed", "- kind: PersistentVolumeClaim", true, false},
@@ -98,11 +104,11 @@ func TestScopeNamespaceRequiresExplicitRestoreOptIn(t *testing.T) {
 func TestLoadScopeOptionalBaselineRequiredDelta(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1api.AddToScheme(scheme))
-	baseline := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: DefaultConfigMap, Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- group: example.io"}}
+	baseline := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "velero-ownerref-config", Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- group: example.io"}}
 	delta := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- kind: PersistentVolumeClaim"}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseline, delta).Build()
 	ref := &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: delta.Name}
-	s, warnings, err := LoadScope(context.Background(), c, "velero", "", ref)
+	s, warnings, err := LoadScope(context.Background(), c, "velero", baseline.Name, ref)
 	require.NoError(t, err)
 	assert.True(t, warnings.IsEmpty())
 	assert.True(t, s.IsInScope(schema.GroupVersionKind{Group: "example.io", Kind: "Child"}))
@@ -111,15 +117,15 @@ func TestLoadScopeOptionalBaselineRequiredDelta(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, warnings.IsEmpty())
 	ref.Name = "absent"
-	_, _, err = LoadScope(context.Background(), c, "velero", "", ref)
+	_, _, err = LoadScope(context.Background(), c, "velero", baseline.Name, ref)
 	require.Error(t, err)
 	ref.Name = delta.Name
 	baseline.Data[InScopeConfigKey] = "- kind: Namespace"
 	require.NoError(t, c.Update(context.Background(), baseline))
-	_, _, err = LoadScope(context.Background(), c, "velero", "", ref)
+	_, _, err = LoadScope(context.Background(), c, "velero", baseline.Name, ref)
 	require.ErrorContains(t, err, "baseline")
 	ref.Kind = "Secret"
-	_, _, err = LoadScope(context.Background(), c, "velero", "", ref)
+	_, _, err = LoadScope(context.Background(), c, "velero", baseline.Name, ref)
 	require.ErrorContains(t, err, "reference")
 }
 
@@ -131,9 +137,9 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 		wantActive, wantWarning bool
 		expected                string
 	}{
-		{name: "absent default"},
+		{name: "unconfigured"},
 		{name: "explicit absent baseline", baselineName: "absent", wantWarning: true},
-		{name: "default baseline only", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, wantActive: true},
+		{name: "explicit example baseline", baselineName: "velero-ownerref-config", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, wantActive: true},
 		{name: "custom baseline only", baselineName: "custom", baseline: map[string]string{InScopeConfigKey: "- kind: Secret"}, wantActive: true},
 		{name: "per-restore only", delta: map[string]string{InScopeConfigKey: "- kind: PersistentVolumeClaim"}, wantActive: true},
 		{name: "combined", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, delta: map[string]string{InScopeConfigKey: "- kind: PersistentVolumeClaim"}, wantActive: true},
@@ -149,6 +155,10 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 		{name: "restore survives excluded baseline", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, delta: map[string]string{InScopeConfigKey: "- kind: Secret", OutOfScopeConfigKey: "- group: example.io"}, wantActive: true},
 		{name: "Namespace selected", delta: map[string]string{InScopeConfigKey: "- kind: Namespace"}, wantActive: true},
 		{name: "Namespace excluded", delta: map[string]string{InScopeConfigKey: "- kind: Namespace", OutOfScopeConfigKey: "- kind: Namespace"}},
+		{name: "Job baseline selected", baseline: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job"}, wantActive: true},
+		{name: "Job restore selected", delta: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job"}, wantActive: true},
+		{name: "Job excluded", baseline: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job"}, delta: map[string]string{OutOfScopeConfigKey: "- group: batch\n  kind: Job"}},
+		{name: "Job group excluded", delta: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job", OutOfScopeConfigKey: "- group: batch"}},
 		{name: "missing restore", missingDelta: true, expected: "load ownerRefConfigMap"},
 		{name: "invalid baseline despite exclusions", baseline: map[string]string{InScopeConfigKey: "- kind: Namespace"}, delta: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}, expected: "invalid baseline"},
 		{name: "invalid restore despite empty baseline", baseline: map[string]string{}, delta: map[string]string{InScopeConfigKey: "["}, expected: "invalid ownerRefConfigMap"},
@@ -159,11 +169,12 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 			require.NoError(t, corev1api.AddToScheme(scheme))
 			c := fake.NewClientBuilder().WithScheme(scheme).Build()
 			baselineName := tc.baselineName
-			if baselineName == "" {
-				baselineName = DefaultConfigMap
-			} else {
-				// A named baseline takes precedence; never fall back to the conventional one.
-				require.NoError(t, c.Create(t.Context(), &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: DefaultConfigMap, Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- group: decoy.io"}}))
+			if tc.baseline != nil && baselineName == "" {
+				baselineName = "baseline"
+			}
+			if baselineName != "velero-ownerref-config" {
+				// An unselected ConfigMap must never contribute inclusions, even when a named baseline is absent.
+				require.NoError(t, c.Create(t.Context(), &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "velero-ownerref-config", Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- group: decoy.io"}}))
 			}
 			if tc.baseline != nil {
 				require.NoError(t, c.Create(t.Context(), &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: baselineName, Namespace: "velero"}, Data: tc.baseline}))
@@ -175,7 +186,7 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 			if tc.delta != nil || tc.missingDelta {
 				ref = &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: "delta"}
 			}
-			scope, warnings, err := LoadScope(t.Context(), c, "velero", tc.baselineName, ref)
+			scope, warnings, err := LoadScope(t.Context(), c, "velero", baselineName, ref)
 			if tc.expected != "" {
 				require.ErrorContains(t, err, tc.expected)
 				assert.Nil(t, scope)
@@ -191,15 +202,52 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 	}
 }
 
+func TestLoadScopeReadsOnlySelectedConfigMaps(t *testing.T) {
+	for _, data := range []string{"- group: unselected.io", "["} {
+		for _, deltaPresent := range []bool{false, true} {
+			t.Run(data+"/delta="+strconv.FormatBool(deltaPresent), func(t *testing.T) {
+				scheme := runtime.NewScheme()
+				require.NoError(t, corev1api.AddToScheme(scheme))
+				var reads []client.ObjectKey
+				c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+					&corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "velero-ownerref-config", Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: data}},
+					&corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- kind: Secret"}},
+				).WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, base client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						reads = append(reads, key)
+						return base.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+				var ref *corev1api.TypedLocalObjectReference
+				if deltaPresent {
+					ref = &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: "delta"}
+				}
+				scope, warnings, err := LoadScope(t.Context(), c, "velero", "", ref)
+				require.NoError(t, err)
+				assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+				if deltaPresent {
+					assert.Equal(t, []client.ObjectKey{{Namespace: "velero", Name: "delta"}}, reads)
+					require.NotNil(t, scope)
+					assert.True(t, scope.IsInScope(schema.GroupVersionKind{Version: "v1", Kind: "Secret"}))
+					assert.False(t, scope.IsInScope(schema.GroupVersionKind{Group: "unselected.io", Kind: "Child"}))
+				} else {
+					assert.Empty(t, reads, "no configuration references must mean no ConfigMap reads")
+					assert.Nil(t, scope)
+				}
+			})
+		}
+	}
+}
+
 func TestLoadScopeBaselineReadFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
-		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, DefaultConfigMap, errors.New("denied"))},
+		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "baseline", errors.New("denied"))},
 		{"unavailable", apierrors.NewServiceUnavailable("unavailable")},
 	} {
-		for _, baselineName := range []string{"", "custom"} {
+		for _, baselineName := range []string{"baseline", "custom"} {
 			for _, deltaPresent := range []bool{false, true} {
 				t.Run(tc.name+"/"+baselineName+"/delta="+strconv.FormatBool(deltaPresent), func(t *testing.T) {
 					scheme := runtime.NewScheme()
@@ -244,6 +292,15 @@ func TestScopeExclusionPrecedence(t *testing.T) {
 		{"PVC baseline excluded", "- kind: PersistentVolumeClaim", "", "- kind: PersistentVolumeClaim", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, false},
 		{"PVC default excluded", "", "", "", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, false},
 		{"PVC restore selected", "", "- kind: PersistentVolumeClaim", "", schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, true},
+		{"Job default excluded", "", "", "", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, false},
+		{"Job baseline selected", "- group: batch\n  kind: Job", "", "", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, true},
+		{"Job restore selected", "", "- group: batch\n  kind: Job", "", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, true},
+		{"Job baseline group selected", "- group: batch", "", "", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, true},
+		{"Job restore group selected", "", "- group: batch", "", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, true},
+		{"Job exclusion overrides baseline group", "- group: batch", "", "- group: batch\n  kind: Job", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, false},
+		{"Job exclusion overrides restore inclusion", "", "- group: batch\n  kind: Job", "- group: batch\n  kind: Job", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, false},
+		{"batch exclusion overrides Job baseline", "- group: batch\n  kind: Job", "", "- group: batch", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, false},
+		{"batch exclusion overrides Job restore", "", "- group: batch\n  kind: Job", "- group: batch", schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}, false},
 		{"denied exclusion allowed", "- group: apps", "", "- group: apps\n  kind: ReplicaSet", schema.GroupVersionKind{Group: "apps", Kind: "ReplicaSet"}, false},
 		{"deny list still wins", "- group: apps", "", "[]", schema.GroupVersionKind{Group: "apps", Kind: "ReplicaSet"}, false},
 		{"empty list preserves baseline", "- group: example.io", "", "[]", schema.GroupVersionKind{Group: "example.io", Kind: "Child"}, true},
@@ -300,15 +357,11 @@ func TestScopeExclusionValidationIsAtomic(t *testing.T) {
 }
 
 func TestLoadScopeExclusionOnlyConfigMap(t *testing.T) {
-	for _, baselineName := range []string{"", "custom-baseline"} {
+	for _, baselineName := range []string{"velero-ownerref-config", "custom-baseline"} {
 		t.Run(baselineName, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, corev1api.AddToScheme(scheme))
-			name := baselineName
-			if name == "" {
-				name = DefaultConfigMap
-			}
-			baseline := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- group: example.io"}}
+			baseline := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: baselineName, Namespace: "velero"}, Data: map[string]string{InScopeConfigKey: "- group: example.io"}}
 			delta := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "delta", Namespace: "velero"}, Data: map[string]string{OutOfScopeConfigKey: "- group: example.io\n  kind: Child"}}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseline, delta).Build()
 			ref := &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: delta.Name}

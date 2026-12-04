@@ -1960,6 +1960,9 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		itemStatus := ctx.restoredItems[itemKey]
 		itemStatus.itemExists = itemExists
 		ctx.restoredItems[itemKey] = itemStatus
+		// Parent identity is independent of content restoration policy. Register
+		// before resetting metadata or taking an existing-object skip path.
+		ctx.registerOwnerRefObject(ownerRefBackup, fromCluster, obj.GroupVersionKind(), false)
 
 		// PodVolumeRestores are only created for pods Velero creates, so an
 		// existing pod silently skips the volume data restore. For an in-place
@@ -2005,8 +2008,6 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 			}
 		}
 
-		// Retain identity before resetMetadataAndStatus clears the live UID.
-		liveOwnerRefObject := fromCluster.DeepCopy()
 		// Remove insubstantial metadata.
 		fromCluster, err = resetMetadataAndStatus(fromCluster)
 		if err != nil {
@@ -2022,9 +2023,6 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 		fromClusterWithLabels := fromCluster.DeepCopy() // saving the in-cluster object so that we can create label patch if overall patch fails
 
 		equalExistingObject := equality.Semantic.DeepEqual(fromCluster, obj)
-		if equalExistingObject || newGR == kuberesource.ServiceAccounts || ctx.restore.Spec.ExistingResourcePolicy == velerov1api.ResourcePolicyTypeUpdate || (newGR == kuberesource.PersistentVolumeClaims && ctx.restore.IsVolumeDataInplaceRestore()) {
-			ctx.registerOwnerRefObject(ownerRefBackup, liveOwnerRefObject, obj.GroupVersionKind(), false)
-		}
 		if !equalExistingObject {
 			switch newGR {
 			case kuberesource.ServiceAccounts:

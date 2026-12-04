@@ -19,13 +19,11 @@ import (
 	"os"
 
 	corev1api "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/velero-io/velero/internal/ownerref"
-	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/archive"
 )
 
@@ -60,12 +58,9 @@ func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired, live 
 	liveObject := &unstructured.Unstructured{Object: content}
 	// Typed clients omit TypeMeta; discovery still needs the Namespace GVK.
 	liveObject.SetGroupVersionKind(corev1api.SchemeGroupVersion.WithKind("Namespace"))
-	if created || ctx.restore.Spec.ExistingResourcePolicy == velerov1.ResourcePolicyTypeUpdate ||
-		(equality.Semantic.DeepEqual(desired.Labels, live.Labels) &&
-			equality.Semantic.DeepEqual(desired.Annotations, live.Annotations) &&
-			equality.Semantic.DeepEqual(desired.Spec, live.Spec)) {
-		ctx.registerOwnerRefObject(backup, liveObject, liveObject.GroupVersionKind(), created)
-	}
+	// Existing Namespaces supply parent identities even when their content differs;
+	// created=false keeps their own ownerReferences out of the child queue.
+	ctx.registerOwnerRefObject(backup, liveObject, liveObject.GroupVersionKind(), created)
 	if ctx.ownerRefNamespaces == nil {
 		ctx.ownerRefNamespaces = make(map[string]bool)
 	}

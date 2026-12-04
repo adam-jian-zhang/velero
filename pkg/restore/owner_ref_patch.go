@@ -40,8 +40,8 @@ import (
 )
 
 // DefaultOwnerRefStageTimeout is the fallback timeout applied to an ownerReference
-// relinking stage when no explicit deadline or resource timeout is provided.
-const DefaultOwnerRefStageTimeout = 10 * time.Minute
+// relinking stage when no positive dedicated timeout is provided internally.
+const DefaultOwnerRefStageTimeout = ownerref.DefaultRelinkTimeout
 
 // OwnerRefStageContext bounds ownerReference API work while retaining
 // cancellation from the restore/controller lifetime.

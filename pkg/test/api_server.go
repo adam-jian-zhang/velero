@@ -50,6 +50,7 @@ func NewAPIServer(t *testing.T) *APIServer {
 				{Group: "", Version: "v1", Resource: "secrets"}:                                            "SecretsList",
 				{Group: "", Version: "v1", Resource: "serviceaccounts"}:                                    "ServiceAccountsList",
 				{Group: "apps", Version: "v1", Resource: "deployments"}:                                    "DeploymentsList",
+				{Group: "batch", Version: "v1", Resource: "jobs"}:                                          "JobList",
 				{Group: "apiextensions.k8s.io", Version: "v1beta1", Resource: "customresourcedefinitions"}: "CRDList",
 				{Group: "velero.io", Version: "v1", Resource: "volumesnapshotlocations"}:                   "VSLList",
 				{Group: "velero.io", Version: "v1", Resource: "backups"}:                                   "BackupList",

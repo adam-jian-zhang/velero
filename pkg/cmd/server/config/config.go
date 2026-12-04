@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/velero-io/velero/internal/credentials"
+	"github.com/velero-io/velero/internal/ownerref"
 	"github.com/velero-io/velero/pkg/cmd/util/flag"
 	"github.com/velero-io/velero/pkg/constant"
 	podvolumeconfigs "github.com/velero-io/velero/pkg/podvolume/configs"
@@ -164,6 +165,7 @@ type Config struct {
 	DefaultRestoreCSISnapshotTimeout    time.Duration
 	DefaultItemOperationTimeout         time.Duration
 	ResourceTimeout                     time.Duration
+	OwnerRefRelinkTimeout               time.Duration
 	RestoreResourcePriorities           types.Priorities
 	DefaultVolumeSnapshotLocations      flag.Map
 	RestoreOnly                         bool
@@ -207,6 +209,7 @@ func GetDefaultConfig() *Config {
 		DefaultRestoreCSISnapshotTimeout: defaultRestoreCSISnapshotTimeout,
 		DefaultItemOperationTimeout:      defaultItemOperationTimeout,
 		ResourceTimeout:                  resourceTimeout,
+		OwnerRefRelinkTimeout:            ownerref.DefaultRelinkTimeout,
 		StoreValidationFrequency:         defaultStoreValidationFrequency,
 		PodVolumeOperationTimeout:        defaultPodVolumeOperationTimeout,
 		RestoreResourcePriorities:        defaultRestorePriorities,
@@ -257,6 +260,7 @@ func (c *Config) BindFlags(flags *pflag.FlagSet) {
 	flags.StringVar(&c.UploaderType, "uploader-type", c.UploaderType, "Type of uploader to handle the transfer of data of pod volumes")
 	flags.DurationVar(&c.DefaultItemOperationTimeout, "default-item-operation-timeout", c.DefaultItemOperationTimeout, "How long to wait on asynchronous BackupItemActions and RestoreItemActions to complete before timing out. Default is 4 hours")
 	flags.DurationVar(&c.ResourceTimeout, "resource-timeout", c.ResourceTimeout, "How long to wait for resource processes which are not covered by other specific timeout parameters. Default is 10 minutes.")
+	flags.DurationVar(&c.OwnerRefRelinkTimeout, "owner-ref-relink-timeout", c.OwnerRefRelinkTimeout, "Total time allowed for one restore's ownerReference relinking stage, shared across all children, retries, and backoff. Must be positive. Default is 10 minutes.")
 	flags.IntVar(&c.MaxConcurrentK8SConnections, "max-concurrent-k8s-connections", c.MaxConcurrentK8SConnections, "Max concurrent connections number that Velero can create with kube-apiserver. Default is 30.")
 	flags.BoolVar(&c.DefaultSnapshotMoveData, "default-snapshot-move-data", c.DefaultSnapshotMoveData, "Move data by default for all snapshots supporting data movement.")
 	flags.BoolVar(&c.DisableInformerCache, "disable-informer-cache", c.DisableInformerCache, "Disable informer cache for Get calls on restore. With this enabled, it will speed up restore in cases where there are backup resources which already exist in the cluster, but for very large clusters this will increase velero memory usage. Default is false (don't disable).")
@@ -299,7 +303,7 @@ func (c *Config) BindFlags(flags *pflag.FlagSet) {
 		c.DefaultResourceModifierConfigMap,
 		"The name of a ConfigMap in the Velero namespace containing default resource modifier rules applied to all restores. Ignored when a per-restore resource modifier is specified.",
 	)
-	flags.StringVar(&c.OwnerRefConfigMap, "owner-ref-configmap", "", "Baseline ownerReference inScope ConfigMap in the Velero namespace; defaults to velero-ownerref-config. Relinking is inactive without an eligible child selection.")
+	flags.StringVar(&c.OwnerRefConfigMap, "owner-ref-configmap", "", "Baseline ownerReference inScope ConfigMap in the Velero namespace; no baseline is loaded when unset. Relinking is inactive without an eligible child selection.")
 	flags.IntVar(
 		&c.MaxBackupExtractionSize,
 		"max-backup-extraction-size",

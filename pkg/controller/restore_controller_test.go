@@ -120,6 +120,7 @@ func TestFetchBackupInfo(t *testing.T) {
 				false,
 				fakeGlobalClient,
 				10*time.Minute,
+				10*time.Minute,
 				"",
 			)
 
@@ -203,6 +204,7 @@ func TestProcessQueueItemSkips(t *testing.T) {
 				false,
 				fakeGlobalClient,
 				10*time.Minute,
+				10*time.Minute,
 				"",
 			)
 
@@ -269,6 +271,7 @@ func TestRestoreReconcile_CSISnapshotTimeoutDefaulting(t *testing.T) {
 				60*time.Minute,
 				false,
 				fakeGlobalClient,
+				10*time.Minute,
 				10*time.Minute,
 				"",
 			)
@@ -721,6 +724,7 @@ func TestRestoreReconcile(t *testing.T) {
 				false,
 				fakeGlobalClient,
 				10*time.Minute,
+				10*time.Minute,
 				"",
 			)
 
@@ -911,6 +915,7 @@ func TestValidateAndCompleteWhenScheduleNameSpecified(t *testing.T) {
 		false,
 		fakeGlobalClient,
 		10*time.Minute,
+		10*time.Minute,
 		"",
 	)
 
@@ -1008,6 +1013,7 @@ func TestValidateAndCompleteWithResourcePolicySpecified(t *testing.T) {
 		60*time.Minute,
 		false,
 		fakeGlobalClient,
+		10*time.Minute,
 		10*time.Minute,
 		"",
 	)
@@ -1139,6 +1145,7 @@ func TestValidateAndCompleteWithResourceModifierSpecified(t *testing.T) {
 		60*time.Minute,
 		false,
 		fakeGlobalClient,
+		10*time.Minute,
 		10*time.Minute,
 		"",
 	)
@@ -1288,6 +1295,7 @@ func TestValidateAndCompleteWithDefaultResourceModifier(t *testing.T) {
 			60*time.Minute,
 			false,
 			fakeGlobalClient,
+			10*time.Minute,
 			10*time.Minute,
 			defaultCM,
 		)
@@ -1618,7 +1626,7 @@ func TestRestoreControllers_BackupInfoContextPropagation(t *testing.T) {
 		t.Helper()
 		return NewRestoreReconciler(t.Context(), ns, &fakeRestorer{kbClient: cli}, cli, velerotest.NewLogger(), logrus.InfoLevel,
 			func(logrus.FieldLogger) clientmgmt.Manager { return pm }, NewFakeSingleObjectBackupStoreGetter(store),
-			metrics.NewServerMetrics(), logging.FormatText, 30*time.Minute, 60*time.Minute, false, cli, 10*time.Minute, "").Reconcile
+			metrics.NewServerMetrics(), logging.FormatText, 30*time.Minute, 60*time.Minute, false, cli, 10*time.Minute, 10*time.Minute, "").Reconcile
 	}
 
 	tests := []struct {

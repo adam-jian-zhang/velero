@@ -19,7 +19,6 @@ import (
 	"fmt"
 
 	corev1api "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -28,18 +27,16 @@ import (
 )
 
 const (
-	DefaultConfigMap    = "velero-ownerref-config"
 	InScopeConfigKey    = "inScope"
 	OutOfScopeConfigKey = "outOfScope"
 )
 
-// DenyListGroupKinds lists core leaf/intermediate workloads that must NEVER receive
-// ownerReference relinking to preserve standard controller adoption semantics.
+// DenyListGroupKinds lists workload children excluded from ownerReference
+// relinking to preserve native selector-based adoption.
 var DenyListGroupKinds = []schema.GroupKind{
 	{Group: "", Kind: "Pod"},
 	{Group: "", Kind: "ReplicationController"},
 	{Group: "apps", Kind: "ReplicaSet"},
-	{Group: "batch", Kind: "Job"},
 }
 
 // IsDeniedGroupKind checks the workload child deny list.
@@ -158,27 +155,24 @@ func parseScopeEntries(value, section string) ([]ScopeEntry, error) {
 	return entries, nil
 }
 
-// LoadScope loads configuration in the Velero namespace. An absent conventional
-// baseline is silent; other unavailable baselines produce warnings. Invalid content
-// and unavailable per-restore configuration are errors. A nil scope means no
-// children are eligible, so the caller must leave relinking dormant.
+// LoadScope loads only explicitly selected configuration in the Velero namespace.
+// An unavailable baseline produces a warning. Invalid content and unavailable
+// per-restore configuration are errors. A nil scope means no children are eligible,
+// so the caller must leave relinking dormant.
 func LoadScope(ctx context.Context, c client.Client, namespace, baseline string, ref *corev1api.TypedLocalObjectReference) (*Scope, results.Result, error) {
 	warnings := results.Result{}
 	if ref != nil && (ref.Name == "" || (ref.Kind != "" && ref.Kind != "ConfigMap") || (ref.APIGroup != nil && *ref.APIGroup != "")) {
 		return nil, warnings, fmt.Errorf("invalid ownerRefConfigMap reference: name must be set, kind must be ConfigMap and apiGroup must be empty")
 	}
-	explicitBaseline := baseline != ""
-	if !explicitBaseline {
-		baseline = DefaultConfigMap
+	if baseline == "" && ref == nil {
+		return nil, warnings, nil
 	}
 	scope := NewScope()
 	cm := &corev1api.ConfigMap{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: baseline}, cm); err != nil {
-		if explicitBaseline || !apierrors.IsNotFound(err) {
+	if baseline != "" {
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: baseline}, cm); err != nil {
 			warnings.AddVeleroError(fmt.Errorf("ownerReference baseline ConfigMap %s/%s unavailable; using an empty baseline: %w", namespace, baseline, err))
-		}
-	} else {
-		if err := scope.MergeConfigMap(cm, true); err != nil {
+		} else if err := scope.MergeConfigMap(cm, true); err != nil {
 			return nil, warnings, fmt.Errorf("invalid baseline ConfigMap %s: %w", baseline, err)
 		}
 	}

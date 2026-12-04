@@ -269,7 +269,7 @@ func TestOwnerRefExcludedChildStillSuppliesParentUID(t *testing.T) {
 }
 
 func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
-	for _, mode := range []string{"explicit", "implicit", "additional", "existing equal", "existing different", "existing update", "synthesized", "remapped"} {
+	for _, mode := range []string{"explicit", "implicit", "additional", "existing equal", "existing different", "existing different none", "existing update", "synthesized", "remapped"} {
 		for _, optIn := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/opt-in=%t", mode, optIn), func(t *testing.T) {
 				h := newHarness(t)
@@ -301,7 +301,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 				if mode == "implicit" || mode == "additional" || mode == "synthesized" {
 					r.Spec.IncludedResources = []string{"secrets"}
 				}
-				existing := mode == "existing equal" || mode == "existing different" || mode == "existing update"
+				existing := mode == "existing equal" || mode == "existing different" || mode == "existing different none" || mode == "existing update"
 				if existing {
 					live := ns.DeepCopy()
 					live.UID = "existing-namespace"
@@ -311,6 +311,9 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 					}
 					if mode == "existing update" {
 						r.Spec.ExistingResourcePolicy = velerov1.ResourcePolicyTypeUpdate
+					}
+					if mode == "existing different none" {
+						r.Spec.ExistingResourcePolicy = velerov1.ResourcePolicyTypeNone
 					}
 					require.NoError(t, h.KubeClient.Tracker().Add(live))
 				}
@@ -346,12 +349,15 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 				require.True(t, errs.IsEmpty(), "%+v", errs)
 				require.True(t, warnings.IsEmpty(), "%+v", warnings)
 				records, queue := state.Complete()
-				if mode == "existing different" || mode == "synthesized" {
+				if mode == "synthesized" {
 					assert.NotContains(t, records, ns.UID)
 				} else {
 					require.Contains(t, records, ns.UID)
 					assert.Equal(t, ownerref.ScopeCluster, records[ns.UID].Scope)
 					assert.NotEqual(t, ns.UID, records[ns.UID].LiveUID)
+					if existing {
+						assert.Equal(t, types.UID("existing-namespace"), records[ns.UID].LiveUID)
+					}
 				}
 				wantQueue := 1
 				if optIn && !existing && mode != "synthesized" {
@@ -374,7 +380,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 						}
 						continue
 					}
-					if req.Name == "child" && mode != "existing different" && mode != "synthesized" {
+					if req.Name == "child" && mode != "synthesized" {
 						resolved := resolveOwnerReferences(req, records, &warnings)
 						if mode == "remapped" {
 							assert.Empty(t, resolved, "references to renamed Namespace parents remain omissions")

@@ -1,4 +1,5 @@
 # Per-restore additions and exclusions for ownerReference relinking.
+# Works independently of a server baseline; any baseline must be explicitly selected.
 # Select with: velero restore create <name> --from-backup <backup> --owner-ref-restore-configmap restore-ownerrefs
 # No feature flag is required. Relinking is active only with a nonempty effective selection.
 # Do not use as a server baseline: Namespace inclusion and outOfScope are per-restore only.
@@ -9,6 +10,10 @@ metadata:
   namespace: velero
 data:
   inScope: |
+    # Optionally relink newly created Jobs to their CronJob or custom-resource owners.
+    # This restores ownership, not execution progress or CronJob status.
+    # - group: batch
+    #   kind: Job
     # Select PVCs here if they are not already included in the server baseline.
     # Owner deletion can delete the PVC and backing storage, depending on reclaim policy.
     - group: ""
