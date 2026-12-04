@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1api "k8s.io/api/batch/v1"
 	corev1api "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -43,6 +44,7 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, env.Stop()) })
 	scheme := runtime.NewScheme()
+	require.NoError(t, batchv1api.AddToScheme(scheme))
 	require.NoError(t, corev1api.AddToScheme(scheme))
 	require.NoError(t, velerov1.AddToScheme(scheme))
 	c, err := client.New(config, client.Options{Scheme: scheme})
@@ -128,6 +130,73 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	require.NoError(t, c.Update(ctx, r))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
 	assert.Equal(t, 2, loaded.Status.OwnerRefsRelinked)
+
+	// envtest has no CronJob or Job controller; this verifies metadata relinking,
+	// not scheduling, execution continuity, or history cleanup.
+	t.Run("CronJob-owned Job", func(t *testing.T) {
+		jobSpec := batchv1api.JobSpec{Template: corev1api.PodTemplateSpec{Spec: corev1api.PodSpec{
+			RestartPolicy: corev1api.RestartPolicyNever,
+			Containers:    []corev1api.Container{{Name: "task", Image: "test.invalid/task"}},
+		}}}
+		cronJob := &batchv1api.CronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "schedule", Namespace: ns.Name},
+			Spec: batchv1api.CronJobSpec{
+				Schedule: "0 * * * *", JobTemplate: batchv1api.JobTemplateSpec{Spec: jobSpec},
+			},
+		}
+		require.NoError(t, c.Create(ctx, cronJob))
+		preservedRef := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: parent.Name, UID: parent.UID}
+		job := &batchv1api.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "scheduled-run", Namespace: ns.Name, OwnerReferences: []metav1.OwnerReference{preservedRef}},
+			Spec:       jobSpec,
+		}
+		require.NoError(t, c.Create(ctx, job))
+		jobScope := ownerref.NewScope()
+		require.NoError(t, jobScope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- group: batch\n  kind: Job"}}, true))
+		assert.True(t, jobScope.IsInScope(batchv1api.SchemeGroupVersion.WithKind("Job")))
+		assert.False(t, jobScope.IsInScope(batchv1api.SchemeGroupVersion.WithKind("CronJob")))
+		jobState := ownerref.NewState(jobScope)
+		jobState.Enqueue(ownerref.OwnerPatchRequest{
+			Group: "batch", Version: "v1", Kind: "Job", Name: job.Name, Namespace: job.Namespace,
+			RestoredUID: job.UID, Scope: ownerref.ScopeNamespaced,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: cronJob.Name, UID: "backup-cronjob", Controller: ptr.To(true)}},
+		})
+		jobState.Register("backup-cronjob", ownerref.UIDMappingRecord{
+			LiveUID: cronJob.UID, GroupKind: schema.GroupKind{Group: "batch", Kind: "CronJob"}, APIVersion: "batch/v1",
+			Name: cronJob.Name, Namespace: cronJob.Namespace, Scope: ownerref.ScopeNamespaced,
+		})
+		patches, conflicts := 0, 0
+		jobClient := &ownerRefInterceptClient{Client: c, patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			if patches == 1 {
+				concurrent := &batchv1api.Job{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(job), concurrent))
+				concurrent.Annotations = map[string]string{"concurrent": "preserved"}
+				require.NoError(t, c.Update(ctx, concurrent))
+			}
+			patchErr := c.Patch(ctx, obj, patch, opts...)
+			if apierrors.IsConflict(patchErr) {
+				conflicts++
+			}
+			return patchErr
+		}}
+		before := r.Status.OwnerRefsRelinked
+		warnings, errs := ApplyOwnerRefRelinking(ctx, jobClient, r, jobState)
+		require.True(t, warnings.IsEmpty(), "%+v", warnings)
+		require.True(t, errs.IsEmpty(), "%+v", errs)
+		assert.Equal(t, 2, patches)
+		assert.Equal(t, 1, conflicts)
+		assert.Equal(t, before+1, r.Status.OwnerRefsRelinked)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(job), job))
+		require.Len(t, job.OwnerReferences, 2)
+		assert.Equal(t, preservedRef, job.OwnerReferences[0])
+		assert.Equal(t, cronJob.UID, job.OwnerReferences[1].UID)
+		assert.Equal(t, ptr.To(true), job.OwnerReferences[1].Controller)
+		assert.Equal(t, "preserved", job.Annotations["concurrent"])
+		require.NoError(t, c.Update(ctx, r))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(r), loaded))
+		assert.Equal(t, before+1, loaded.Status.OwnerRefsRelinked)
+	})
 
 	// This API-only case verifies PVC metadata relinking, not volume controller
 	// lifecycle behavior: envtest does not run those Kubernetes controllers.

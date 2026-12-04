@@ -17,11 +17,15 @@ package ownerref
 import (
 	"slices"
 	"sync"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+// DefaultRelinkTimeout bounds one restore's entire ownerReference relinking stage.
+const DefaultRelinkTimeout = 10 * time.Minute
 
 // ResourceScope distinguishes discovery failure from a known resource scope.
 type ResourceScope uint8

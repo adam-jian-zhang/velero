@@ -117,6 +117,7 @@ type restoreReconciler struct {
 	backupStoreGetter                persistence.ObjectBackupStoreGetter
 	globalCrClient                   client.Client
 	resourceTimeout                  time.Duration
+	ownerRefRelinkTimeout            time.Duration
 	defaultResourceModifierConfigMap string
 	ownerRefConfigMap                string
 }
@@ -144,6 +145,7 @@ func NewRestoreReconciler(
 	disableInformerCache bool,
 	globalCrClient client.Client,
 	resourceTimeout time.Duration,
+	ownerRefRelinkTimeout time.Duration,
 	defaultResourceModifierConfigMap string,
 	ownerRefConfigMap ...string,
 ) *restoreReconciler {
@@ -168,6 +170,7 @@ func NewRestoreReconciler(
 
 		globalCrClient:                   globalCrClient,
 		resourceTimeout:                  resourceTimeout,
+		ownerRefRelinkTimeout:            ownerRefRelinkTimeout,
 		defaultResourceModifierConfigMap: defaultResourceModifierConfigMap,
 	}
 
@@ -705,7 +708,7 @@ func (r *restoreReconciler) runValidatedRestore(ctx context.Context, restore *ap
 		if parent == nil {
 			parent = context.Background()
 		}
-		patchCtx, cancel := pkgrestore.OwnerRefStageContext(parent, r.resourceTimeout)
+		patchCtx, cancel := pkgrestore.OwnerRefStageContext(parent, r.ownerRefRelinkTimeout)
 		warnings, errs := pkgrestore.ApplyOwnerRefRelinking(patchCtx, r.globalCrClient, restore, info.ownerRefState)
 		cancel()
 		restoreWarnings.Merge(&warnings)

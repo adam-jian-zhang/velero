@@ -60,6 +60,79 @@ func newOwnerRefState(requests ...ownerref.OwnerPatchRequest) *ownerref.OwnerRef
 	return state
 }
 
+func TestOwnerRefStageContext(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		timeout, want time.Duration
+	}{
+		{name: "zero fallback", want: ownerref.DefaultRelinkTimeout},
+		{name: "negative fallback", timeout: -time.Second, want: ownerref.DefaultRelinkTimeout},
+		{name: "dedicated duration", timeout: time.Minute, want: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := time.Now()
+			ctx, cancel := OwnerRefStageContext(context.Background(), tc.timeout)
+			defer cancel()
+			after := time.Now()
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			assert.False(t, deadline.Before(before.Add(tc.want)))
+			assert.False(t, deadline.After(after.Add(tc.want)))
+		})
+	}
+	parent, cancelParent := context.WithTimeout(t.Context(), time.Minute)
+	defer cancelParent()
+	ctx, cancel := OwnerRefStageContext(parent, time.Hour)
+	defer cancel()
+	parentDeadline, _ := parent.Deadline()
+	deadline, _ := ctx.Deadline()
+	assert.Equal(t, parentDeadline, deadline, "an earlier parent deadline bounds relinking")
+	cancelParent()
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
+}
+
+func TestOwnerRefStageDeadlineSharedAcrossChildrenAndRetries(t *testing.T) {
+	first := newOwnerRefChild()
+	second := first.DeepCopy()
+	second.SetName("child-1")
+	second.SetUID("child-1-uid")
+	base := newOwnerRefRestoreClient(t, first, second)
+	ctx, cancel := OwnerRefStageContext(t.Context(), time.Minute)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	checkDeadline := func(ctx context.Context) {
+		t.Helper()
+		got, ok := ctx.Deadline()
+		require.True(t, ok)
+		assert.Equal(t, deadline, got, "children and retries must retain the original stage deadline")
+	}
+	gets, patches := 0, 0
+	api := &ownerRefInterceptClient{Client: base,
+		get: func(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			gets++
+			checkDeadline(ctx)
+			return base.Get(ctx, key, obj, opts...)
+		},
+		patch: func(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			checkDeadline(ctx)
+			if patches == 1 {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "children"}, obj.GetName(), fmt.Errorf("concurrent update"))
+			}
+			return base.Patch(ctx, obj, patch, opts...)
+		},
+	}
+	firstRequest, secondRequest := newOwnerRefRequest(), newOwnerRefRequest()
+	secondRequest.Name, secondRequest.RestoredUID = second.GetName(), second.GetUID()
+	r := newOwnerRefRestore()
+	warnings, errs := ApplyOwnerRefRelinking(ctx, api, r, newOwnerRefState(firstRequest, secondRequest))
+	assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+	require.True(t, errs.IsEmpty(), "%+v", errs)
+	assert.Equal(t, 3, gets)
+	assert.Equal(t, 3, patches)
+	assert.Equal(t, 2, r.Status.OwnerRefsRelinked)
+}
+
 func TestOwnerRefMergeFieldPrecedence(t *testing.T) {
 	for _, tc := range []struct {
 		name                                               string
@@ -356,7 +429,7 @@ func TestOwnerRefDeadlineAccountsForUnattemptedAndOmittedChildren(t *testing.T) 
 	}
 	restore := newOwnerRefRestore()
 	state := newOwnerRefState(req, sibling, omission)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := OwnerRefStageContext(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	warnings, errs := ApplyOwnerRefRelinking(ctx, c, restore, state)
 	require.Len(t, errs.Namespaces["work"], 2)
@@ -376,7 +449,7 @@ func TestOwnerRefRetryAfterHonorsStageCancellation(t *testing.T) {
 	}}
 	state := newOwnerRefState(newOwnerRefRequest())
 	restore := newOwnerRefRestore()
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := OwnerRefStageContext(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	_, errs := ApplyOwnerRefRelinking(ctx, c, restore, state)
 	assert.False(t, errs.IsEmpty())
