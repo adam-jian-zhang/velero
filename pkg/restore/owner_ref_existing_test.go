@@ -44,9 +44,12 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 			policy                           velerov1.ResourcePolicyType
 			selected, excluded, failedLookup bool
 			missingBackupUID, missingLiveUID bool
+			remap                            bool
 		}{
 			{name: "default skip"},
+			{name: "remapped skip", remap: true},
 			{name: "none skip", policy: velerov1.ResourcePolicyTypeNone},
+			{name: "update", policy: velerov1.ResourcePolicyTypeUpdate},
 			{name: "selected existing parent", policy: velerov1.ResourcePolicyTypeNone, selected: true},
 			{name: "excluded before lookup", excluded: true},
 			{name: "failed lookup", failedLookup: true},
@@ -59,6 +62,10 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 				continue
 			}
 			t.Run(fmt.Sprintf("%s/disable-cache=%t", tc.name, disableCache), func(t *testing.T) {
+				targetNamespace := "work"
+				if tc.remap {
+					targetNamespace = "destination"
+				}
 				h := newHarness(t)
 				h.AddItems(t, velerotest.Secrets())
 				h.restorer.resourcePriorities.HighPriorities = []string{"secrets", "mycustomkinds.mygroup.io"}
@@ -70,6 +77,7 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 				parent.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "Secret", Name: "root", UID: "backup-root", Controller: ptr.To(true)}})
 				liveParent := parent.DeepCopy()
 				liveParent.SetUID("parent-live")
+				liveParent.SetNamespace(targetNamespace)
 				liveParent.Object["spec"] = map[string]any{"replicas": int64(5)}
 				liveParent.SetLabels(map[string]string{"live": "preserved"})
 				liveParent.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "Secret", Name: "live-root", UID: "live-root", Controller: ptr.To(true)}})
@@ -81,7 +89,7 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 				}
 				resource := &velerotest.APIResource{Group: "mygroup.io", Version: "v1", Name: "mycustomkinds", Kind: "MyCustomKind", Namespaced: true, Items: []metav1.Object{liveParent}}
 				h.AddItems(t, resource)
-				before, err := h.DynamicClient.Resource(resource.GVR()).Namespace("work").Get(t.Context(), parent.GetName(), metav1.GetOptions{})
+				before, err := h.DynamicClient.Resource(resource.GVR()).Namespace(targetNamespace).Get(t.Context(), parent.GetName(), metav1.GetOptions{})
 				require.NoError(t, err)
 				if tc.failedLookup {
 					h.DynamicClient.PrependReactor("get", "mycustomkinds", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -90,7 +98,7 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 				}
 				var request *Request
 				h.DynamicClient.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
-					assert.NotContains(t, request.RestoredItems, itemKey{resource: resourceKey(parent), namespace: "work", name: "parent"}, "the child is restored before the parent is processed")
+					assert.NotContains(t, request.RestoredItems, itemKey{resource: resourceKey(parent), namespace: targetNamespace, name: "parent"}, "the child is restored before the parent is processed")
 					obj := action.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
 					assert.Empty(t, obj.GetOwnerReferences())
 					obj.SetUID("child-live")
@@ -108,6 +116,9 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 				state := ownerref.NewState(scope)
 				r := defaultRestore().IncludedResources("secrets", "mycustomkinds.mygroup.io").Result()
 				r.Spec.ExistingResourcePolicy = tc.policy
+				if tc.remap {
+					r.Spec.NamespaceMapping = map[string]string{"work": targetNamespace}
+				}
 				if tc.excluded {
 					r.Spec.ExcludedResources = []string{"mycustomkinds.mygroup.io"}
 				}
@@ -122,24 +133,36 @@ func TestOwnerRefExistingParentSkipRegistration(t *testing.T) {
 					assert.True(t, warnings.IsEmpty(), "%+v", warnings)
 				} else if tc.failedLookup {
 					assert.Contains(t, fmt.Sprint(warnings), "parent lookup denied")
+				} else if tc.policy == velerov1.ResourcePolicyTypeUpdate {
+					assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+					assert.Equal(t, ItemRestoreResultUpdated, request.RestoredItems[itemKey{resource: resourceKey(parent), namespace: targetNamespace, name: "parent"}].action)
 				} else {
 					assert.Contains(t, fmt.Sprint(warnings), "in-cluster version is different than the backed-up version")
-					assert.Equal(t, ItemRestoreResultSkipped, request.RestoredItems[itemKey{resource: resourceKey(parent), namespace: "work", name: "parent"}].action)
+					assert.Equal(t, ItemRestoreResultSkipped, request.RestoredItems[itemKey{resource: resourceKey(parent), namespace: targetNamespace, name: "parent"}].action)
 				}
 				records, queue := state.Complete()
 				require.Len(t, queue, 1, "only the newly created child queues, even if the parent is selected")
 				assert.Equal(t, "child", queue[0].Name)
+				assert.Equal(t, targetNamespace, queue[0].Namespace)
 				wantRegistered := !tc.excluded && !tc.failedLookup && !tc.missingBackupUID && !tc.missingLiveUID
 				if wantRegistered {
 					require.Contains(t, records, types.UID("parent-old"))
 					assert.Equal(t, types.UID("parent-live"), records["parent-old"].LiveUID)
+					assert.Equal(t, targetNamespace, records["parent-old"].Namespace)
 				} else {
 					assert.NotContains(t, records, types.UID("parent-old"))
 				}
-				after, err := h.DynamicClient.Tracker().Get(resource.GVR(), "work", parent.GetName())
+				after, err := h.DynamicClient.Tracker().Get(resource.GVR(), targetNamespace, parent.GetName())
 				require.NoError(t, err)
-				assert.Equal(t, before, after, "skipped parent content, UID, labels, and ownership remain unchanged")
-				liveChild, err := h.DynamicClient.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace("work").Get(t.Context(), child.Name, metav1.GetOptions{})
+				if tc.policy == velerov1.ResourcePolicyTypeUpdate {
+					updated := after.(*unstructured.Unstructured)
+					assert.Equal(t, before.GetUID(), updated.GetUID())
+					assert.Equal(t, targetNamespace, updated.GetNamespace())
+					assert.Equal(t, parent.Object["spec"], updated.Object["spec"])
+				} else {
+					assert.Equal(t, before, after, "skipped parent content, UID, labels, and ownership remain unchanged")
+				}
+				liveChild, err := h.DynamicClient.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace(targetNamespace).Get(t.Context(), child.Name, metav1.GetOptions{})
 				require.NoError(t, err)
 				assert.Empty(t, liveChild.GetOwnerReferences(), "ownership remains stripped until relinking")
 				base := velerotest.NewFakeControllerRuntimeClient(t, liveChild, before.DeepCopy())

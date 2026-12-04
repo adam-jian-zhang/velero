@@ -47,10 +47,10 @@ func namespaceOwnerRefState(t *testing.T, child *corev1api.Namespace) *ownerref.
 	state := ownerref.NewState(scope)
 	// The owner is registered after the child was queued.
 	state.Enqueue(ownerref.OwnerPatchRequest{
-		Version: "v1", Kind: "Namespace", Name: child.Name, RestoredUID: child.UID, Scope: ownerref.ScopeCluster,
+		Version: "v1", Kind: "Namespace", Name: child.Name, RestoredUID: child.UID,
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}},
 	})
-	state.Register("root-old", ownerref.UIDMappingRecord{LiveUID: "root-new", GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: "root", Scope: ownerref.ScopeCluster})
+	state.Register("root-old", ownerref.UIDMappingRecord{LiveUID: "root-new", GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: "root"})
 	return state
 }
 
@@ -91,7 +91,7 @@ func TestOwnerRefNamespacePatchAndIdentity(t *testing.T) {
 			// A failed Namespace must not prevent another child from being patched.
 			other := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "work", UID: "other-uid"}}
 			require.NoError(t, base.Create(t.Context(), other))
-			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Name: other.Name, Namespace: other.Namespace, RestoredUID: other.UID, Scope: ownerref.ScopeNamespaced, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}})
+			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Name: other.Name, Namespace: other.Namespace, RestoredUID: other.UID, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}})
 			r := newOwnerRefRestore()
 			warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, r, state)
 			assert.True(t, warnings.IsEmpty(), "%+v", warnings)
@@ -125,7 +125,6 @@ func TestOwnerRefNamespaceRejectsNamespacedOwner(t *testing.T) {
 	record := records["root-old"]
 	queue[0].OwnerReferences[0].Kind = "ConfigMap"
 	record.GroupKind.Kind = "ConfigMap"
-	record.Scope = ownerref.ScopeNamespaced
 	record.Namespace = child.Name
 	records["root-old"] = record
 	warnings := results.Result{}

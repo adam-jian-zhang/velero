@@ -29,7 +29,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/velero-io/velero/internal/ownerref"
-	discoverymocks "github.com/velero-io/velero/pkg/discovery/mocks"
 )
 
 func TestOwnerRefEmitsDestinationServedVersion(t *testing.T) {
@@ -62,9 +61,7 @@ func TestOwnerRefEmitsDestinationServedVersion(t *testing.T) {
 				return base.Get(ctx, key, obj, opts...)
 			}
 			state := ownerref.NewState(ownerref.NewScope())
-			discovery := &discoverymocks.Helper{}
-			discovery.On("KindFor", parent.GroupVersionKind()).Return(schema.GroupVersionResource{Group: "example.io", Version: "v2", Resource: "parents"}, metav1.APIResource{Namespaced: true}, nil)
-			registration := &restoreContext{ownerRefRelink: state, kbClient: c, discoveryHelper: discovery}
+			registration := &restoreContext{ownerRefRelink: state, kbClient: c}
 			backup := parent.DeepCopy()
 			backup.SetUID("parent-old")
 			registration.registerOwnerRefObject(backup, parent, parent.GroupVersionKind(), false)

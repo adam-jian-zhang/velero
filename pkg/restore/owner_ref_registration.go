@@ -56,7 +56,7 @@ func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired, live 
 		return fmt.Errorf("convert namespace %s for ownerReference registration: %w", desired.Name, err)
 	}
 	liveObject := &unstructured.Unstructured{Object: content}
-	// Typed clients omit TypeMeta; discovery still needs the Namespace GVK.
+	// Typed clients omit TypeMeta; registration still needs the Namespace GVK.
 	liveObject.SetGroupVersionKind(corev1api.SchemeGroupVersion.WithKind("Namespace"))
 	// Existing Namespaces supply parent identities even when their content differs;
 	// created=false keeps their own ownerReferences out of the child queue.
@@ -68,6 +68,9 @@ func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired, live 
 	return nil
 }
 
+// registerOwnerRefObject requires live to be a successful Create response or an
+// observed target object, before metadata reset. Its destination namespace must
+// never be copied from backup or plugin input; empty means cluster-scoped.
 func (ctx *restoreContext) registerOwnerRefObject(backup, live *unstructured.Unstructured, fallback schema.GroupVersionKind, created bool) {
 	if ctx.ownerRefRelink == nil {
 		return
@@ -92,14 +95,6 @@ func (ctx *restoreContext) registerOwnerRefObject(backup, live *unstructured.Uns
 			}
 		}
 	}
-	if ctx.discoveryHelper != nil {
-		if _, resource, err := ctx.discoveryHelper.KindFor(gvk); err == nil {
-			record.Scope = ownerref.ScopeCluster
-			if resource.Namespaced {
-				record.Scope = ownerref.ScopeNamespaced
-			}
-		}
-	}
 	ctx.ownerRefRelink.Register(backup.GetUID(), record)
 	if !created || !ctx.ownerRefRelink.Scope.IsInScope(gvk) || len(backup.GetOwnerReferences()) == 0 {
 		return
@@ -107,7 +102,6 @@ func (ctx *restoreContext) registerOwnerRefObject(backup, live *unstructured.Uns
 	ctx.ownerRefRelink.Enqueue(ownerref.OwnerPatchRequest{
 		Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind,
 		Name: live.GetName(), Namespace: live.GetNamespace(), RestoredUID: live.GetUID(),
-		Scope:           record.Scope,
 		OwnerReferences: backup.GetOwnerReferences(),
 	})
 }

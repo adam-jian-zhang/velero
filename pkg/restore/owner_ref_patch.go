@@ -65,6 +65,8 @@ func (versions ownerRefServedVersions) contains(ref metav1.OwnerReference) bool 
 	return versions[schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind)]
 }
 
+// resolveOwnerReferences uses recorded target namespaces for ownership validation.
+// A nonempty owner namespace must match the child, including a cluster-scoped child.
 func resolveOwnerReferences(req ownerref.OwnerPatchRequest, records map[types.UID]ownerref.UIDMappingRecord, warnings *results.Result) []metav1.OwnerReference {
 	var resolved []metav1.OwnerReference
 	for _, ref := range req.OwnerReferences {
@@ -76,11 +78,9 @@ func resolveOwnerReferences(req ownerref.OwnerPatchRequest, records map[types.UI
 			reason = "parent missing or excluded from synchronous restore"
 		case err != nil || record.GroupKind != (schema.GroupKind{Group: gv.Group, Kind: ref.Kind}) || record.Name != ref.Name:
 			reason = "parent name or GroupKind changed"
-		case (record.Scope != ownerref.ScopeNamespaced && record.Scope != ownerref.ScopeCluster) || (req.Scope != ownerref.ScopeNamespaced && req.Scope != ownerref.ScopeCluster):
-			reason = "owner or child scope is unknown"
 		case record.APIVersion == "":
 			reason = "parent destination API version is unknown"
-		case record.Scope == ownerref.ScopeNamespaced && (req.Scope != ownerref.ScopeNamespaced || record.Namespace != req.Namespace):
+		case record.Namespace != "" && record.Namespace != req.Namespace:
 			reason = "invalid owner scope or target namespace"
 		}
 		if reason != "" {

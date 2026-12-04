@@ -151,7 +151,7 @@ func TestOwnerRefPVCParentResolutionIndependentOfChildDenyList(t *testing.T) {
 			require.Len(t, queue, 1, "parent child-denial/selection must not prevent parent registration")
 			assert.False(t, scope.IsInScope(parent))
 			assert.Equal(t, types.UID("live-parent"), records["backup-parent"].LiveUID)
-			for _, mode := range []string{"valid", "missing", "renamed", "wrong kind", "wrong namespace", "unknown scope", "unknown version"} {
+			for _, mode := range []string{"valid", "missing", "renamed", "wrong kind", "wrong namespace", "unknown version"} {
 				t.Run(mode, func(t *testing.T) {
 					record := records["backup-parent"]
 					switch mode {
@@ -161,8 +161,6 @@ func TestOwnerRefPVCParentResolutionIndependentOfChildDenyList(t *testing.T) {
 						record.GroupKind.Kind = "Other"
 					case "wrong namespace":
 						record.Namespace = "other"
-					case "unknown scope":
-						record.Scope = ownerref.ScopeUnknown
 					case "unknown version":
 						record.APIVersion = ""
 					}
