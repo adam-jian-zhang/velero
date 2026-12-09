@@ -671,6 +671,21 @@ func (p *Policies) GetMatchAction(res any) (*Action, error) {
 	return p.match(volume), nil
 }
 
+// HasExclude reports whether any loaded volume policy rule declares exclude
+// patterns. Callers use it to skip exclusion diagnostics, and their extra
+// lookups, for policies that never use the feature.
+func (p *Policies) HasExclude() bool {
+	if p == nil {
+		return false
+	}
+	for i := range p.volumePolicies {
+		if len(p.volumePolicies[i].exclude) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // GetEffectiveExclude evaluates exclude patterns using the Two-Level Winner
 // Overlay model:
 //  1. Intra-scope first-match in Backup Scope (B_win).

@@ -84,10 +84,9 @@ func (c *errorInjectingClient) Create(ctx context.Context, obj crclient.Object, 
 // stubVolumeHelper is a test double for vhutil.VolumeHelper used to reach
 // Execute branches that validated volume policies cannot (Phase-2 exclude guard).
 type stubVolumeHelper struct {
-	snapshot       bool
-	dataMover      string
-	exclude        []string
-	excludeDropped bool
+	snapshot  bool
+	dataMover string
+	exclude   []string
 }
 
 func (s *stubVolumeHelper) ShouldPerformSnapshot(runtime.Unstructured, schema.GroupResource) (bool, error) {
@@ -109,7 +108,7 @@ func (s *stubVolumeHelper) GetDataMoverFromActionParameters(runtime.Unstructured
 	return s.dataMover
 }
 func (s *stubVolumeHelper) GetEffectiveExclude(runtime.Unstructured, schema.GroupResource, bool) ([]string, bool, error) {
-	return s.exclude, s.excludeDropped, nil
+	return s.exclude, false, nil
 }
 
 func TestExecute(t *testing.T) {
@@ -429,29 +428,6 @@ func TestExecute(t *testing.T) {
 			},
 			expectUnfilteredUpload: true,
 			expectLogContains:      "effective data mover cannot filter source data",
-		},
-		{
-			name:    "warns when inherited exclude is dropped for a velero-block winning action",
-			backup:  builder.ForBackup("velero", "test").SnapshotMoveData(true).DataMover("velero-block").CSISnapshotTimeout(1 * time.Minute).Result(),
-			pvc:     builder.ForPersistentVolumeClaim("velero", "testPVC").VolumeName("testPV").StorageClass("testSC").Phase(corev1api.ClaimBound).Result(),
-			pv:      builder.ForPersistentVolume("testPV").CSI("hostpath", "testVolume").Result(),
-			sc:      builder.ForStorageClass("testSC").Provisioner("hostpath").Result(),
-			vsClass: builder.ForVolumeSnapshotClass("testVSClass").Driver("hostpath").ObjectMeta(builder.WithLabels(velerov1api.VolumeSnapshotClassSelectorLabel, "")).Result(),
-			volumeHelper: &stubVolumeHelper{
-				snapshot:       true,
-				dataMover:      "velero-block",
-				excludeDropped: true,
-			},
-			extraObjects: []runtime.Object{
-				&corev1api.Node{
-					ObjectMeta: metav1.ObjectMeta{Name: "linux-node", Labels: map[string]string{corev1api.LabelOSStable: "linux"}},
-				},
-				&appsv1api.DaemonSet{
-					ObjectMeta: metav1.ObjectMeta{Namespace: "velero", Name: "node-agent"},
-					Status:     appsv1api.DaemonSetStatus{NumberReady: 3},
-				},
-			},
-			expectLogContains: "cannot filter source data",
 		},
 		{
 			name:           "warns when exclude is set but SnapshotMoveData is false",

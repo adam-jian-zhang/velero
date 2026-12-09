@@ -72,6 +72,9 @@ func (s *SynchronizedVSList) Get() []*volume.Snapshot {
 // Request is a request for a backup, with all references to other objects
 // materialized (e.g. backup/snapshot locations, includes/excludes, etc.)
 type Request struct {
+	// exclusionWarnings deduplicates volume policy exclusion diagnostics across
+	// concurrent pod/PVC/PV visits of the same volume.
+	exclusionWarnings sync.Map
 	*velerov1api.Backup
 	StorageLocation           *velerov1api.BackupStorageLocation
 	SnapshotLocations         []*velerov1api.VolumeSnapshotLocation

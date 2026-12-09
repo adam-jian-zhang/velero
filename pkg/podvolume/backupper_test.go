@@ -1208,7 +1208,7 @@ func TestVolumeFilterDataPVLookup(t *testing.T) {
 	}
 }
 
-func TestBackupPodVolumesDroppedExclusionsWarningOnSkip(t *testing.T) {
+func TestBackupPodVolumesSkipDoesNotWarnAboutDroppedExclusions(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, velerov1api.AddToScheme(scheme))
 	require.NoError(t, corev1api.AddToScheme(scheme))
@@ -1269,6 +1269,8 @@ volumePolicies:
 	_, summary, errs := bp.BackupPodVolumes(backup, pod, []string{"fake-volume-1"}, p, log)
 	assert.Empty(t, errs)
 	assert.NotNil(t, summary)
-	assert.Contains(t, logOutput.String(), "Volume policy exclusions from global baseline were dropped for volume fake-volume-1 of pod fake-ns/fake-pod")
-	assert.Contains(t, logOutput.String(), "cannot filter source data")
+	// Dropped-exclusion warnings are owned by outer item processing; this path
+	// only honors the skip action.
+	assert.NotContains(t, logOutput.String(), "were dropped")
+	assert.Contains(t, logOutput.String(), "skip backup of volume fake-volume-1")
 }

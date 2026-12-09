@@ -17,10 +17,28 @@ limitations under the License.
 package volumehelper
 
 import (
+	"strings"
+
 	corev1api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
+
+// IsPodVolumeDataSource reports whether a pod volume can carry data that Velero
+// may back up. It excludes volumes that cannot be backed up with pod volume backup
+// (hostPath is not mounted into /var/lib/kubelet/pods) and volumes whose data
+// comes from kube state (Secrets, ConfigMaps, projected, DownwardAPI, and the
+// default service account token). Diagnostics about volume policies must use the
+// same boundary as volume selection, otherwise a catch-all policy would also
+// report on pod infrastructure volumes.
+func IsPodVolumeDataSource(volume corev1api.Volume) bool {
+	return volume.HostPath == nil &&
+		volume.Secret == nil &&
+		volume.ConfigMap == nil &&
+		volume.Projected == nil &&
+		volume.DownwardAPI == nil &&
+		!strings.HasPrefix(volume.Name, "default-token")
+}
 
 // PVCMustInclusionTracker provides read-only checks for whether a PVC is included
 // in the backup as BIA's additionalItems through annotation

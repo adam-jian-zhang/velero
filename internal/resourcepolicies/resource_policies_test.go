@@ -3882,3 +3882,22 @@ func TestPolicyMatches(t *testing.T) {
 		assert.False(t, policyMatches(p, vol))
 	})
 }
+
+func TestHasExclude(t *testing.T) {
+	build := func(rules ...VolumePolicy) *Policies {
+		p := &Policies{}
+		require.NoError(t, p.BuildPolicy(&ResourcePolicies{Version: "v1", VolumePolicies: rules}))
+		return p
+	}
+	skip := Action{Type: Skip}
+	fsBackup := Action{Type: FSBackup}
+
+	assert.False(t, (*Policies)(nil).HasExclude())
+	assert.False(t, build().HasExclude())
+	assert.False(t, build(VolumePolicy{Conditions: map[string]any{}, Action: skip}).HasExclude())
+	assert.False(t, build(VolumePolicy{Conditions: map[string]any{}, Action: fsBackup, Exclude: []string{}}).HasExclude())
+	assert.True(t, build(
+		VolumePolicy{Conditions: map[string]any{"storageClass": []string{"a"}}, Action: skip},
+		VolumePolicy{Conditions: map[string]any{}, Action: fsBackup, Exclude: []string{"*.tmp"}},
+	).HasExclude())
+}
