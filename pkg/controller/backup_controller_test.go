@@ -2769,6 +2769,76 @@ func TestPrepareBackupRequest_GlobalVolumePolicies_LoadError(t *testing.T) {
 	assert.Empty(t, res.Annotations[velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation])
 }
 
+// TestPrepareBackupRequestDoesNotSelectGlobalPolicyFromAnnotation verifies that the
+// global-policy annotation is a server-stamped record, not a user input: a
+// user-supplied value neither selects a global policy nor survives preparation.
+func TestPrepareBackupRequestDoesNotSelectGlobalPolicyFromAnnotation(t *testing.T) {
+	formatFlag := logging.FormatText
+	logger := logging.DefaultLogger(logrus.DebugLevel, formatFlag)
+
+	newCM := func(name string) *corev1api.ConfigMap {
+		return &corev1api.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: velerov1api.DefaultNamespace},
+			Data: map[string]string{"policies.yaml": `version: v1
+volumePolicies:
+  - conditions:
+      storageClass:
+        - gp2
+    action:
+      type: skip
+`},
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		serverFlag   string
+		wantAnnotate string
+		wantPolicies bool
+	}{
+		{name: "no server flag", wantAnnotate: "", wantPolicies: false},
+		{name: "server flag wins over user annotation", serverFlag: "server-global", wantAnnotate: "server-global", wantPolicies: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := velerotest.NewFakeControllerRuntimeClient(t, newCM("user-global"), newCM("server-global"),
+				builder.ForBackupStorageLocation(velerov1api.DefaultNamespace, "loc-1").Result())
+			apiServer := velerotest.NewAPIServer(t)
+			discoveryHelper, err := discovery.NewHelper(apiServer.DiscoveryClient, logger)
+			require.NoError(t, err)
+
+			c := &backupReconciler{
+				logger:                        logger,
+				discoveryHelper:               discoveryHelper,
+				kbClient:                      fakeClient,
+				clock:                         &clock.RealClock{},
+				formatFlag:                    formatFlag,
+				defaultBackupLocation:         "loc-1",
+				globalVolumePoliciesConfigMap: tc.serverFlag,
+			}
+
+			backup := defaultBackup().StorageLocation("loc-1").
+				ObjectMeta(builder.WithAnnotations(velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation, "user-global")).Result()
+			res := c.prepareBackupRequest(ctx, backup, logger)
+			defer res.WorkerPool.Stop()
+
+			for _, e := range res.Status.ValidationErrors {
+				assert.NotContains(t, e, "resource policies")
+			}
+			assert.Equal(t, tc.wantAnnotate, res.Annotations[velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation])
+			if !tc.wantPolicies {
+				assert.Nil(t, res.ResPolicies)
+				return
+			}
+			require.NotNil(t, res.ResPolicies)
+			action, err := res.ResPolicies.GetMatchAction(resourcepolicies.VolumeFilterData{
+				PersistentVolume: &corev1api.PersistentVolume{Spec: corev1api.PersistentVolumeSpec{StorageClassName: "gp2"}},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, action)
+		})
+	}
+}
+
 // TestPrepareBackupRequest_ClusterScopedFilterPolicyIncompatibleWithOldFilters verifies
 // that a backup referencing a ResourcePolicy ConfigMap with clusterScopedFilterPolicy
 // produces a validation error when old-style resource filters are also set on the spec.
