@@ -1093,6 +1093,18 @@ func TestSetupPolicy(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to read Exclude uploader config")
 	})
 
+	t.Run("malformed pattern fails before the policy is stored", func(t *testing.T) {
+		captured = nil
+		log := logrus.New()
+		log.SetOutput(io.Discard)
+		_, err := setupPolicy(t.Context(), repoWriter, sourceInfo, map[string]string{
+			"Exclude": `["bad\\"]`,
+		}, log)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid filesystem exclude patterns")
+		assert.Nil(t, captured)
+	})
+
 	t.Run("no Exclude key retains mandatory platform rules", func(t *testing.T) {
 		captured = nil
 		log := logrus.New()
@@ -1106,6 +1118,23 @@ func TestSetupPolicy(t *testing.T) {
 			assert.Empty(t, captured.FilesPolicy.IgnoreRules)
 		}
 	})
+}
+
+// TestCacheTaggedRootBypassesLazyMatcherCompilation documents why setupPolicy must
+// compile Volume Policy patterns up front: Kopia compiles ignore rules lazily while
+// walking, and a CACHEDIR.TAG at the source root makes the walker return an empty
+// directory before any rule is compiled.
+func TestCacheTaggedRootBypassesLazyMatcherCompilation(t *testing.T) {
+	path := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(path, "CACHEDIR.TAG"), []byte("Signature: 8a477f597d28d172789f06886806bc55\n"), 0600))
+	root, err := getLocalFSEntry(path)
+	require.NoError(t, err)
+	p := getDefaultPolicy()
+	p.FilesPolicy.IgnoreRules = []string{"bad\\"}
+	effective, _ := policy.MergePolicies([]*policy.Policy{p}, snapshot.SourceInfo{})
+	entries, err := fs.GetAllEntries(t.Context(), ignorefs.New(root.(fs.Directory), policy.BuildTree(map[string]*policy.Policy{".": effective}, policy.DefaultPolicy)))
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestFilesystemIgnoreRulesMandatoryWindowsExclusions(t *testing.T) {
