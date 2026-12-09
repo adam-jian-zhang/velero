@@ -552,9 +552,15 @@ func (v *volumeHelperImpl) GetEffectiveExclude(obj runtime.Unstructured, groupRe
 		pvcPtr = pvc
 		foundPV, err := kubeutil.GetPVForPVC(pvc, v.client)
 		if err != nil {
-			// Leave pv nil so matching falls through to PVC-only conditions,
-			// matching ShouldPerformSnapshot. A zero PV would fail storageClass
-			// rules and silently drop exclude patterns.
+			// A Bound claim with an assigned PV must not be matched without its PV
+			// metadata: PV-based conditions would be skipped and a different policy
+			// (with different exclusions) could win.
+			if kubeutil.PVLookupMustSucceed(pvc) {
+				return nil, false, err
+			}
+			// Pending/Lost claims have no readable PV. Leave pv nil so matching falls
+			// through to PVC-only conditions, matching ShouldPerformSnapshot. A zero
+			// PV would fail storageClass rules and silently drop exclude patterns.
 			v.logger.WithError(err).Warnf("failed to get PV for PVC %s", pvc.Namespace+"/"+pvc.Name)
 		} else {
 			pv = foundPV

@@ -1911,6 +1911,66 @@ func TestGetEffectiveExcludePVCWithoutPV(t *testing.T) {
 	})
 }
 
+// A failed PV lookup must not change which policy matches for a Bound claim with an
+// assigned PV, while Pending and Lost claims keep PVC-only matching.
+func TestGetEffectiveExcludePVLookup(t *testing.T) {
+	policies := &resourcepolicies.ResourcePolicies{
+		Version: "v1",
+		VolumePolicies: []resourcepolicies.VolumePolicy{
+			{
+				Conditions: map[string]any{"pvcLabels": map[string]string{"env": "prod"}},
+				Action:     resourcepolicies.Action{Type: resourcepolicies.FSBackup},
+				Exclude:    []string{"*.tmp"},
+			},
+		},
+	}
+	p := &resourcepolicies.Policies{}
+	require.NoError(t, p.BuildPolicy(policies))
+
+	for _, tc := range []struct {
+		name    string
+		pvc     *corev1api.PersistentVolumeClaim
+		pv      *corev1api.PersistentVolume
+		wantErr bool
+	}{
+		{
+			name: "bound claim with readable PV",
+			pvc:  builder.ForPersistentVolumeClaim("ns", "c").ObjectMeta(builder.WithLabels("env", "prod")).VolumeName("pv").Phase(corev1api.ClaimBound).Result(),
+			pv:   builder.ForPersistentVolume("pv").Result(),
+		},
+		{
+			name:    "bound claim whose assigned PV cannot be read fails",
+			pvc:     builder.ForPersistentVolumeClaim("ns", "c").ObjectMeta(builder.WithLabels("env", "prod")).VolumeName("pv").Phase(corev1api.ClaimBound).Result(),
+			wantErr: true,
+		},
+		{
+			name: "lost claim keeps PVC-only matching",
+			pvc:  builder.ForPersistentVolumeClaim("ns", "c").ObjectMeta(builder.WithLabels("env", "prod")).VolumeName("gone-pv").Phase(corev1api.ClaimLost).Result(),
+		},
+		{
+			name: "pending claim keeps PVC-only matching",
+			pvc:  builder.ForPersistentVolumeClaim("ns", "c").ObjectMeta(builder.WithLabels("env", "prod")).Phase(corev1api.ClaimPending).Result(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []runtime.Object
+			if tc.pv != nil {
+				objs = append(objs, tc.pv)
+			}
+			vh := NewVolumeHelperImpl(p, ptr.To(true), logrus.StandardLogger(), velerotest.NewFakeControllerRuntimeClient(t, objs...), false, false, nil)
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(tc.pvc)
+			require.NoError(t, err)
+			got, _, err := vh.GetEffectiveExclude(&unstructured.Unstructured{Object: obj}, kuberesource.PersistentVolumeClaims, false)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"*.tmp"}, got)
+		})
+	}
+}
+
 func TestNewVolumeHelperImplWithCacheLoadsGlobalPolicies(t *testing.T) {
 	globalCM := &corev1api.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "global-volume-policy", Namespace: "velero"},

@@ -1163,6 +1163,51 @@ func TestVolumeFilterData(t *testing.T) {
 	})
 }
 
+// A failed PV lookup must not change policy matching for a Bound claim with an
+// assigned PV, while Pending and Lost claims keep PVC-only matching.
+func TestVolumeFilterDataPVLookup(t *testing.T) {
+	existingPV := builder.ForPersistentVolume("pv").Result()
+	for _, tc := range []struct {
+		name      string
+		pvc       *corev1api.PersistentVolumeClaim
+		objs      []runtime.Object
+		wantErr   bool
+		wantPVSet bool
+	}{
+		{
+			name:      "bound claim with readable PV",
+			pvc:       builder.ForPersistentVolumeClaim("ns", "c").VolumeName("pv").Phase(corev1api.ClaimBound).Result(),
+			objs:      []runtime.Object{existingPV},
+			wantPVSet: true,
+		},
+		{
+			name:    "bound claim whose assigned PV cannot be read fails",
+			pvc:     builder.ForPersistentVolumeClaim("ns", "c").VolumeName("pv").Phase(corev1api.ClaimBound).Result(),
+			wantErr: true,
+		},
+		{
+			name: "lost claim keeps PVC-only matching",
+			pvc:  builder.ForPersistentVolumeClaim("ns", "c").VolumeName("gone-pv").Phase(corev1api.ClaimLost).Result(),
+		},
+		{
+			name: "pending claim keeps PVC-only matching",
+			pvc:  builder.ForPersistentVolumeClaim("ns", "c").Phase(corev1api.ClaimPending).Result(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &backupper{crClient: velerotest.NewFakeControllerRuntimeClient(t, tc.objs...)}
+			vfd, err := b.volumeFilterData(tc.pvc, nil)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPVSet, vfd.PersistentVolume != nil)
+			assert.Same(t, tc.pvc, vfd.PVC)
+		})
+	}
+}
+
 func TestBackupPodVolumesDroppedExclusionsWarningOnSkip(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, velerov1api.AddToScheme(scheme))
