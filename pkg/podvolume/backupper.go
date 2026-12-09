@@ -338,10 +338,7 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 			}
 		}
 
-		var (
-			exclude        []string
-			excludeDropped bool
-		)
+		var exclude []string
 		if resPolicies != nil {
 			vfd, err := b.volumeFilterData(pvc, &volume)
 			if err != nil {
@@ -353,20 +350,14 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 				errs = append(errs, errors.Wrapf(err, "error getting match action for volume %s", volumeName))
 				continue
 			}
-			exclude, excludeDropped, err = resPolicies.GetEffectiveExclude(vfd)
+			// Inherited patterns dropped because the winning action cannot honor
+			// exclusions are reported once per volume by outer item processing.
+			exclude, _, err = resPolicies.GetEffectiveExclude(vfd)
 			if err != nil {
 				errs = append(errs, errors.Wrapf(err, "error getting exclude patterns for volume %s", volumeName))
 				continue
 			}
-			if excludeDropped {
-				// The winning action (skip/custom/velero-block) cannot honor
-				// exclusions; inherited patterns are dropped.
-				actionType := ""
-				if action != nil {
-					actionType = string(action.Type)
-				}
-				log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s of pod %s/%s: winning action %q cannot filter source data", volumeName, pod.Namespace, pod.Name, actionType)
-			} else if len(exclude) > 0 {
+			if len(exclude) > 0 {
 				// Log at the wiring point (server process) so the
 				// resolved list lands in the backup logs.
 				log.WithField("exclude", exclude).Infof("Resolved volume policy exclude patterns for volume %s of pod %s/%s (uploader: %s)", volumeName, pod.Namespace, pod.Name, b.uploaderType)

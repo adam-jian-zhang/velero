@@ -53,6 +53,7 @@ import (
 	"github.com/velero-io/velero/pkg/podvolume"
 	"github.com/velero-io/velero/pkg/util/boolptr"
 	csiutil "github.com/velero-io/velero/pkg/util/csi"
+	kubeutil "github.com/velero-io/velero/pkg/util/kube"
 	"github.com/velero-io/velero/pkg/util/volumehelper"
 )
 
@@ -244,6 +245,9 @@ func (ib *itemBackupper) backupItemInternal(logger logrus.FieldLogger, obj runti
 			// already backed up (this would be in a read-write-many scenario,
 			// where it's been backed up from another pod), since we don't need >1 backup per PVC.
 			for _, volume := range pod.Spec.Volumes {
+				if volumehelper.IsPodVolumeDataSource(volume) {
+					ib.reportDroppedExclusionsForPodVolume(volume, pod, log)
+				}
 				shouldDoFSBackup, err := ib.volumeHelperImpl.ShouldPerformFSBackup(volume, *pod)
 
 				if err != nil {
@@ -269,6 +273,10 @@ func (ib *itemBackupper) backupItemInternal(logger logrus.FieldLogger, obj runti
 				}
 			}
 		}
+	}
+
+	if groupResource == kuberesource.PersistentVolumeClaims || groupResource == kuberesource.PersistentVolumes {
+		ib.reportDroppedExclusionsForVolumeItem(obj, groupResource, name, log)
 	}
 
 	// capture the version of the object before invoking plugin actions as the plugin may update
@@ -944,4 +952,119 @@ func zoneFromPVNodeAffinity(res *corev1api.PersistentVolume, topologyKeys ...str
 	}
 
 	return "", ""
+}
+
+// policyVolumeKey identifies a volume across the pod, PVC and PV items that
+// reference it, so diagnostics are reported once per volume.
+func policyVolumeKey(source resourcepolicies.VolumeFilterData, fallback string) string {
+	if source.PVC != nil {
+		return "pvc/" + source.PVC.Namespace + "/" + source.PVC.Name
+	}
+	if source.PersistentVolume != nil {
+		if claim := source.PersistentVolume.Spec.ClaimRef; claim != nil {
+			return "pvc/" + claim.Namespace + "/" + claim.Name
+		}
+		return "pv/" + source.PersistentVolume.Name
+	}
+	return "pod-volume/" + fallback
+}
+
+// reportDroppedExclusions warns once per volume when inherited global exclusions
+// are dropped because the winning action (skip, custom, or snapshot with
+// velero-block) cannot filter source data. This is outer item processing's job:
+// a volume routed to skip or custom handling never reaches the PodVolume
+// backupper or the CSI plugin, which would otherwise be the only reporters.
+//
+// This is diagnostics only: it never returns an error and never changes how an
+// item is backed up. Callers skip it when no loaded rule declares exclusions.
+func (ib *itemBackupper) reportDroppedExclusions(source resourcepolicies.VolumeFilterData, identity string, log logrus.FieldLogger) {
+	_, dropped, err := ib.backupRequest.ResPolicies.GetEffectiveExclude(source)
+	if err != nil {
+		log.WithError(err).Debug("unable to evaluate volume policy exclusions, skipping dropped-exclusion diagnostics")
+		return
+	}
+	if !dropped {
+		return
+	}
+	key := policyVolumeKey(source, identity)
+	if _, loaded := ib.backupRequest.exclusionWarnings.LoadOrStore(key, true); loaded {
+		return
+	}
+	winningAction := "unknown"
+	if action, err := ib.backupRequest.ResPolicies.GetMatchAction(source); err == nil && action != nil {
+		winningAction = string(action.Type)
+		if action.Type == resourcepolicies.Snapshot {
+			if mover, err := action.GetDataMover(); err == nil {
+				winningAction += " with data mover " + mover
+			}
+		}
+	}
+	log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s: winning action %q cannot filter source data", key, winningAction)
+}
+
+// pvForDiagnostics returns the PV of a claim for diagnostics. ok is false when
+// the lookup failed for a Bound claim with an assigned PV: the real backup path
+// reports that error, so diagnostics are skipped instead of matching policies
+// with incomplete metadata.
+func (ib *itemBackupper) pvForDiagnostics(pvc *corev1api.PersistentVolumeClaim) (pv *corev1api.PersistentVolume, ok bool) {
+	pv, err := kubeutil.GetPVForPVC(pvc, ib.kbClient)
+	if err != nil {
+		return nil, !kubeutil.PVLookupMustSucceed(pvc)
+	}
+	return pv, true
+}
+
+func (ib *itemBackupper) reportDroppedExclusionsForPodVolume(volume corev1api.Volume, pod *corev1api.Pod, log logrus.FieldLogger) {
+	if !ib.backupRequest.ResPolicies.HasExclude() {
+		return
+	}
+	var pv *corev1api.PersistentVolume
+	var pvc *corev1api.PersistentVolumeClaim
+	if volume.PersistentVolumeClaim != nil {
+		var err error
+		pvc, err = kubeutil.GetPVCForPodVolume(&volume, pod, ib.kbClient)
+		if err != nil {
+			log.WithError(err).Debug("unable to get PVC for pod volume, skipping dropped-exclusion diagnostics")
+			return
+		}
+		var ok bool
+		if pv, ok = ib.pvForDiagnostics(pvc); !ok {
+			return
+		}
+	}
+	ib.reportDroppedExclusions(resourcepolicies.NewVolumeFilterData(pv, &volume, pvc), pod.Namespace+"/"+pod.Name+"/"+volume.Name, log)
+}
+
+func (ib *itemBackupper) reportDroppedExclusionsForVolumeItem(obj runtime.Unstructured, groupResource schema.GroupResource, name string, log logrus.FieldLogger) {
+	if !ib.backupRequest.ResPolicies.HasExclude() {
+		return
+	}
+	var pv *corev1api.PersistentVolume
+	var pvc *corev1api.PersistentVolumeClaim
+	if groupResource == kuberesource.PersistentVolumeClaims {
+		pvc = new(corev1api.PersistentVolumeClaim)
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pvc); err != nil {
+			log.WithError(err).Debug("unable to convert item to PVC, skipping dropped-exclusion diagnostics")
+			return
+		}
+		var ok bool
+		if pv, ok = ib.pvForDiagnostics(pvc); !ok {
+			return
+		}
+	} else {
+		pv = new(corev1api.PersistentVolume)
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), pv); err != nil {
+			log.WithError(err).Debug("unable to convert item to PV, skipping dropped-exclusion diagnostics")
+			return
+		}
+		if claim := pv.Spec.ClaimRef; claim != nil {
+			// A PV can outlive its claim (for example a Released PV); without a
+			// readable claim the PV is matched on its own metadata.
+			claimed := new(corev1api.PersistentVolumeClaim)
+			if err := ib.kbClient.Get(context.TODO(), kbClient.ObjectKey{Namespace: claim.Namespace, Name: claim.Name}, claimed); err == nil {
+				pvc = claimed
+			}
+		}
+	}
+	ib.reportDroppedExclusions(resourcepolicies.NewVolumeFilterData(pv, nil, pvc), name, log)
 }

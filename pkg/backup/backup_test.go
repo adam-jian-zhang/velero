@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/velero-io/velero/internal/resourcepolicies"
 	"github.com/velero-io/velero/internal/volume"
@@ -6628,4 +6629,87 @@ func TestGetNamespaceFilter_CacheBypass(t *testing.T) {
 	// Since NamespacedFilterMap is empty, this would normally return nil,
 	// but the cache should return our cachedFilter.
 	assert.Same(t, cachedFilter, req.GetNamespaceFilter("cached-ns"))
+}
+
+// runOuterExclusionBackupWithObjects runs a real Backup with a global and a
+// per-backup volume policy and returns the backup log. The objects are created
+// in the client so the outer best-effort PVC/PV lookups can read them.
+func runOuterExclusionBackupWithObjects(t *testing.T, globalPolicy, localPolicy string, clientObjs []kbclient.Object, items ...*test.APIResource) (string, error) {
+	t.Helper()
+	pool := StartItemBlockWorkerPool(t.Context(), 2, logrus.New())
+	defer pool.Stop()
+	h := newHarness(t, pool)
+	for _, obj := range clientObjs {
+		// The fake client clears TypeMeta on the object it is given; the same
+		// objects are also used as API items, so hand it a copy.
+		require.NoError(t, h.backupper.kbClient.Create(t.Context(), obj.DeepCopyObject().(kbclient.Object)))
+	}
+	for _, item := range items {
+		h.addItems(t, item)
+	}
+	global := builder.ForConfigMap("velero", "global").Data("policy", globalPolicy).Result()
+	local := builder.ForConfigMap("velero", "local").Data("policy", localPolicy).Result()
+	require.NoError(t, h.backupper.kbClient.Create(t.Context(), global))
+	require.NoError(t, h.backupper.kbClient.Create(t.Context(), local))
+	backup := defaultBackup().ResourcePolicies("local").Result()
+	p, err := resourcepolicies.GetResourcePoliciesFromBackupWithGlobal(*backup, h.backupper.kbClient, "global", "velero", h.log)
+	require.NoError(t, err)
+	req := &Request{Backup: backup, ResPolicies: p, SkippedVolumeTracker: NewSkipVolumeTracker(), BackedUpItems: NewBackedUpItemsMap(), WorkerPool: pool}
+	var logs bytes.Buffer
+	log := logrus.New()
+	log.SetOutput(&logs)
+	err = h.backupper.Backup(log, req, new(bytes.Buffer), nil, nil, nil)
+	return logs.String(), err
+}
+
+func TestOuterExclusionWarnings(t *testing.T) {
+	const dropped = "Volume policy exclusions from global baseline were dropped"
+	globalWithExclude := "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: fs-backup}\n  exclude: ['*.tmp']\n"
+	pvcVolume := corev1api.Volume{Name: "data", VolumeSource: corev1api.VolumeSource{PersistentVolumeClaim: &corev1api.PersistentVolumeClaimVolumeSource{ClaimName: "claim"}}}
+	// Real pods receive a projected service-account volume automatically. It is
+	// not a policy data source and must not create a second warning.
+	tokenVolume := corev1api.Volume{Name: "kube-api-access-token", VolumeSource: corev1api.VolumeSource{Projected: &corev1api.ProjectedVolumeSource{}}}
+
+	for _, action := range []string{"skip", "custom"} {
+		t.Run(action+" warns once per volume", func(t *testing.T) {
+			pv := builder.ForPersistentVolume("pv").Result()
+			pv.Spec.ClaimRef = &corev1api.ObjectReference{Namespace: "ns", Name: "claim"}
+			pvc := builder.ForPersistentVolumeClaim("ns", "claim").VolumeName("pv").Phase(corev1api.ClaimBound).Result()
+			pod := builder.ForPod("ns", "pod").Result()
+			pod.Spec.Volumes = []corev1api.Volume{pvcVolume, tokenVolume}
+			another := pod.DeepCopy()
+			another.Name = "other-pod"
+
+			logs, err := runOuterExclusionBackupWithObjects(t, globalWithExclude,
+				"version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: "+action+"}\n",
+				[]kbclient.Object{pv, pvc}, test.PVs(pv), test.PVCs(pvc), test.Pods(pod, another))
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(logs, dropped), logs)
+			assert.Contains(t, logs, "pvc/ns/claim")
+		})
+	}
+
+	t.Run("Released PV without its claim is backed up without error", func(t *testing.T) {
+		pv := builder.ForPersistentVolume("released-pv").Phase(corev1api.VolumeReleased).Result()
+		pv.Spec.ClaimRef = &corev1api.ObjectReference{Namespace: "ns", Name: "deleted-claim"}
+		logs, err := runOuterExclusionBackupWithObjects(t, globalWithExclude,
+			"version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: skip}\n",
+			[]kbclient.Object{pv}, test.PVs(pv))
+		require.NoError(t, err, logs)
+		assert.Equal(t, 1, strings.Count(logs, dropped), logs)
+	})
+
+	t.Run("policies without exclude produce no diagnostics", func(t *testing.T) {
+		pv := builder.ForPersistentVolume("pv").Result()
+		pv.Spec.ClaimRef = &corev1api.ObjectReference{Namespace: "ns", Name: "claim"}
+		pvc := builder.ForPersistentVolumeClaim("ns", "claim").VolumeName("pv").Phase(corev1api.ClaimBound).Result()
+		pod := builder.ForPod("ns", "pod").Result()
+		pod.Spec.Volumes = []corev1api.Volume{pvcVolume}
+		logs, err := runOuterExclusionBackupWithObjects(t,
+			"version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: fs-backup}\n",
+			"version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: skip}\n",
+			[]kbclient.Object{pv, pvc}, test.PVs(pv), test.PVCs(pvc), test.Pods(pod))
+		require.NoError(t, err)
+		assert.NotContains(t, logs, dropped)
+	})
 }

@@ -341,13 +341,8 @@ func (p *pvcBackupItemAction) Execute(
 		return nil, nil, "", nil, err
 	}
 	if !shouldSnapshot {
-		if _, excludeDropped, excludeErr := vh.GetEffectiveExclude(item, kuberesource.PersistentVolumeClaims, false); excludeErr == nil && excludeDropped {
-			winningAction := "skip"
-			if matched, act, _, _ := vh.GetActionParameters(item, kuberesource.PersistentVolumeClaims); matched {
-				winningAction = act
-			}
-			p.log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s: winning action %q cannot filter source data", pvc.Name, winningAction)
-		}
+		// Dropped inherited exclusions are reported once per volume by outer item
+		// processing, before routing can bypass this plugin.
 		p.log.Debugf("CSI plugin skip snapshot for PVC %s according to the VolumeHelper setting.",
 			pvc.Namespace+"/"+pvc.Name)
 		return nil, nil, "", nil, err
@@ -420,7 +415,7 @@ func (p *pvcBackupItemAction) Execute(
 
 		dataMoverFromVolumePolicy := vh.GetDataMoverFromActionParameters(item, kuberesource.PersistentVolumeClaims)
 
-		exclude, excludeDropped, excludeErr := vh.GetEffectiveExclude(item, kuberesource.PersistentVolumeClaims, true)
+		exclude, _, excludeErr := vh.GetEffectiveExclude(item, kuberesource.PersistentVolumeClaims, true)
 		if excludeErr != nil {
 			dataUploadLog.WithError(excludeErr).Error("failed to get exclude patterns from volume policies")
 			if deleteErr := p.crClient.Delete(ctx, vs); deleteErr != nil {
@@ -440,18 +435,9 @@ func (p *pvcBackupItemAction) Execute(
 			exclude = nil
 		}
 
-		if excludeDropped {
-			// Inherited exclude patterns are dropped when the
-			// winning action cannot honor exclusions (skip/custom/velero-block).
-			winningAction := effectiveMover
-			if matched, act, _, _ := vh.GetActionParameters(item, kuberesource.PersistentVolumeClaims); matched {
-				winningAction = act
-				if act == string(resourcepolicies.Snapshot) && effectiveMover != "" {
-					winningAction = effectiveMover
-				}
-			}
-			dataUploadLog.Warnf("Volume policy exclusions from global baseline were dropped for volume %s: winning action %q cannot filter source data", pvc.Name, winningAction)
-		} else if len(exclude) > 0 {
+		// Dropped inherited exclusions (winning skip/custom/velero-block action)
+		// are reported once per volume by outer item processing.
+		if len(exclude) > 0 {
 			// Log at the wiring point (server process) so the
 			// resolved list lands in the backup logs.
 			dataUploadLog.WithField("exclude", exclude).Infof("Resolved volume policy exclude patterns (effective data mover: %s)", effectiveMover)
