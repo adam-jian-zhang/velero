@@ -359,8 +359,8 @@ func TestGetExclude(t *testing.T) {
 		},
 		{
 			name:        "empty value",
-			uploaderCfg: map[string]string{Exclude: "  "},
-		},
+			uploaderCfg: map[string]string{Exclude: "  "}, expectErr: true,
+		}, {name: "null", uploaderCfg: map[string]string{Exclude: "null"}, expectErr: true}, {name: "null entry", uploaderCfg: map[string]string{Exclude: `["x",null]`}, expectErr: true},
 		{
 			name:           "round-trip including comma in pattern",
 			uploaderCfg:    map[string]string{Exclude: `["/cache/*","foo,bar.txt","*.tmp"]`},

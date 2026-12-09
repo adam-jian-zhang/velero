@@ -480,20 +480,22 @@ func TestBlockProviderRunBackupExclude(t *testing.T) {
 	})
 
 	t.Run("malformed Exclude JSON is wrapped", func(t *testing.T) {
-		_, _, _, _, _, _, err := bp.RunBackup(
-			t.Context(),
-			"/dev/sda",
-			"",
-			nil,
-			false,
-			"",
-			CBTParam{},
-			uploader.PersistentVolumeBlock,
-			map[string]string{"Exclude": "not-json"},
-			&FakeBackupProgressUpdater{},
-		)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read Exclude uploader config")
+		for _, raw := range []string{"not-json", "null", `[null]`, " "} {
+			_, _, _, _, _, _, err := bp.RunBackup(
+				t.Context(),
+				"/dev/sda",
+				"",
+				nil,
+				false,
+				"",
+				CBTParam{},
+				uploader.PersistentVolumeBlock,
+				map[string]string{"Exclude": raw},
+				&FakeBackupProgressUpdater{},
+			)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "failed to read Exclude uploader config")
+		}
 	})
 }
 

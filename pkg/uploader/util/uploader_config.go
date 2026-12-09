@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
@@ -167,12 +166,22 @@ func GetExclude(uploaderCfg map[string]string) ([]string, error) {
 	if len(raw) > MaxExcludeEncodedBytes {
 		return nil, fmt.Errorf("encoded %q config is %d bytes; maximum is %d bytes", Exclude, len(raw), MaxExcludeEncodedBytes)
 	}
-	if !ok || strings.TrimSpace(raw) == "" {
+	if !ok {
 		return nil, nil
 	}
-	var patterns []string
-	if err := json.Unmarshal([]byte(raw), &patterns); err != nil {
+	var entries []*string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
 		return nil, fmt.Errorf("invalid %q config (expected JSON-encoded string array): %w", Exclude, err)
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("invalid %q config: expected an array", Exclude)
+	}
+	patterns := make([]string, len(entries))
+	for i, entry := range entries {
+		if entry == nil {
+			return nil, fmt.Errorf("invalid %q config: entry %d must be a string", Exclude, i)
+		}
+		patterns[i] = *entry
 	}
 	if err := ValidateExclude(patterns); err != nil {
 		return nil, err

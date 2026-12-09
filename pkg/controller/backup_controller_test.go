@@ -2711,6 +2711,7 @@ volumePolicies:
 	}
 
 	backup := defaultBackup().StorageLocation("loc-1").Result()
+	backup.Annotations = map[string]string{velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation: "untrusted"}
 	res := c.prepareBackupRequest(ctx, backup, logger)
 	defer res.WorkerPool.Stop()
 
@@ -2727,6 +2728,12 @@ volumePolicies:
 	require.NoError(t, err)
 	require.NotNil(t, action)
 	assert.Equal(t, resourcepolicies.Skip, action.Type)
+	c.globalVolumePoliciesConfigMap = ""
+	backup.Annotations[velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation] = "global-volume-policy"
+	withoutGlobal := c.prepareBackupRequest(ctx, backup, logger)
+	defer withoutGlobal.WorkerPool.Stop()
+	require.Nil(t, withoutGlobal.ResPolicies)
+	require.NotContains(t, withoutGlobal.Annotations, velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation)
 }
 
 // TestPrepareBackupRequest_GlobalVolumePolicies_LoadError verifies that when the configured

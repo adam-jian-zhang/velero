@@ -632,9 +632,7 @@ func (b *backupReconciler) prepareBackupRequest(ctx context.Context, backup *vel
 	}
 
 	globalConfigMapName := b.globalVolumePoliciesConfigMap
-	if globalConfigMapName == "" && request.Annotations != nil {
-		globalConfigMapName = request.Annotations[velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation]
-	}
+	delete(request.Annotations, velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation)
 
 	resourcePolicies, err := resourcepolicies.GetResourcePoliciesFromBackupWithGlobal(
 		*request.Backup, b.kbClient, globalConfigMapName, request.Namespace, logger)
@@ -642,9 +640,6 @@ func (b *backupReconciler) prepareBackupRequest(ctx context.Context, backup *vel
 		request.Status.ValidationErrors = append(request.Status.ValidationErrors, fmt.Sprintf("invalid resource policies: %v", err))
 	} else if globalConfigMapName != "" {
 		// Record the contributing global volume policies ConfigMap so `velero backup describe` can surface it.
-		if request.Annotations == nil {
-			request.Annotations = make(map[string]string)
-		}
 		request.Annotations[velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation] = globalConfigMapName
 	}
 	if resourcePolicies != nil && resourcePolicies.GetIncludeExcludePolicy() != nil && collections.UseOldResourceFilters(request.Spec) {

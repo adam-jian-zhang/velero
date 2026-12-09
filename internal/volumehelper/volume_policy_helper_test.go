@@ -1860,7 +1860,7 @@ func TestGetEffectiveExcludePVCWithoutPV(t *testing.T) {
 	require.NoError(t, err)
 	unstructuredPVC := &unstructured.Unstructured{Object: obj}
 
-	t.Run("pvcLabels match applies exclude when PV lookup fails", func(t *testing.T) {
+	t.Run("pvcLabels match applies exclude to an unassigned claim", func(t *testing.T) {
 		policies := &resourcepolicies.ResourcePolicies{
 			Version: "v1",
 			VolumePolicies: []resourcepolicies.VolumePolicy{
@@ -2322,7 +2322,7 @@ func TestGetPVAndMatchAction(t *testing.T) {
 			expectedErr:    false,
 		},
 		{
-			name:          "PVC without matching PV, returns errGetPVForPVC",
+			name:          "unassigned PVC permits PVC-only policy matching",
 			inputObj:      builder.ForPersistentVolumeClaim("ns", "pvc-1").Result(),
 			groupResource: kuberesource.PersistentVolumeClaims,
 			resourcePolicies: &resourcepolicies.ResourcePolicies{
@@ -2330,8 +2330,7 @@ func TestGetPVAndMatchAction(t *testing.T) {
 			},
 			expectedAction: nil,
 			expectedPVName: "",
-			expectedErr:    true,
-			expectedErrStr: "fail to get PV for PVC ns/pvc-1: fail to get PV for PVC",
+			expectedErr:    false,
 		},
 		{
 			name:          "PV with matching VolumePolicy, returns action and PV",

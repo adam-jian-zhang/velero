@@ -524,3 +524,13 @@ missing, waits on a cache that never syncs rather than failing.
 If need to debug the failed test case, please set the `FAIL_FAST=true` for the `make test-e2e` CLI.
 If `FAIL_FAST` is enabled, the pipeline with failed test case will not delete the test bed,
 and the resources(including Velero instance, CRs, and other k8s resources) created during the test are kept.
+
+### Volume content exclusion
+
+Run the filesystem, CSI movement, snapshot-only and validation cases with
+`GINKGO_LABELS='ExcludeFiles && !GlobalExclusionPolicy'`. Run
+`GINKGO_LABELS=GlobalExclusionPolicy` separately against a dedicated Velero
+installation whose server has
+`--global-backup-volume-policies-configmap=e2e-exclude-files-global`.
+The additive case creates and removes that ConfigMap. Use the provider,
+image and storage setup described above for both runs.

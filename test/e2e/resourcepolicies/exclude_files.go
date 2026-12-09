@@ -19,14 +19,19 @@ package resourcepolicies
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	. "github.com/velero-io/velero/test"
 	. "github.com/velero-io/velero/test/e2e/test"
 	"github.com/velero-io/velero/test/util/common"
@@ -35,25 +40,26 @@ import (
 )
 
 const (
-	excludeImportantDB = "important.db"
-	excludeCacheFile   = "cache/session.tmp"
-	excludeLogFile     = "logs/app.log"
-	excludeKeepTmp     = "keep.tmp"
-	excludeOtherTmp    = "other.tmp"
+	excludeGlobalConfigMap = "e2e-exclude-files-global"
+	excludeImportantDB     = "important.db"
+	excludeCacheFile       = "cache/session.tmp"
+	excludeLogFile         = "logs/app.log"
+	excludeKeepTmp         = "keep.tmp"
+	excludeOtherTmp        = "other.tmp"
 )
 
 type ExcludeFilesCase struct {
 	TestCase
-	cmName             string
-	globalCMName       string
-	yamlConfig         string
-	globalYamlConfig   string
-	snapshotMoveData   bool
-	snapshotNoMoveData bool
-	expectBackupFail   bool
-	presentFiles       []string
-	absentFiles        []string
-	filesToWrite       []string
+	cmName              string
+	createdGlobalPolicy bool
+	yamlConfig          string
+	globalYamlConfig    string
+	snapshotMoveData    bool
+	snapshotNoMoveData  bool
+	expectBackupFail    bool
+	presentFiles        []string
+	absentFiles         []string
+	filesToWrite        []string
 }
 
 var ExcludeFilesFSBackupTest = TestFunc(&ExcludeFilesCase{
@@ -192,12 +198,6 @@ func (e *ExcludeFilesCase) Init() error {
 		"--include-namespaces", e.CaseBaseName,
 		"--wait",
 	}
-	if e.globalYamlConfig != "" {
-		e.globalCMName = "global-cm-" + e.CaseBaseName
-		e.BackupArgs = append(e.BackupArgs,
-			"--annotations", fmt.Sprintf("%s=%s", velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation, e.globalCMName),
-		)
-	}
 	switch {
 	case e.snapshotMoveData:
 		e.BackupArgs = append(e.BackupArgs,
@@ -242,12 +242,24 @@ func (e *ExcludeFilesCase) Init() error {
 
 func (e *ExcludeFilesCase) CreateResources() error {
 	if e.globalYamlConfig != "" {
-		By(fmt.Sprintf("Create global configmap %s in namespace %s", e.globalCMName, e.VeleroCfg.VeleroNamespace), func() {
-			Expect(CreateConfigMapFromYAMLData(e.Client.ClientGo, e.globalYamlConfig, e.globalCMName, e.VeleroCfg.VeleroNamespace)).To(Succeed())
-		})
-		By(fmt.Sprintf("Waiting for global configmap %s ready", e.globalCMName), func() {
-			Expect(WaitForConfigMapComplete(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, e.globalCMName)).To(Succeed())
-		})
+		// This fixture runs on an isolated installation configured with the documented server flag.
+		deployment, err := e.Client.ClientGo.AppsV1().Deployments(e.VeleroCfg.VeleroNamespace).Get(e.Ctx, "velero", metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		configured := false
+		for _, container := range deployment.Spec.Template.Spec.Containers {
+			if container.Name == "velero" && slices.Contains(container.Args, "--global-backup-volume-policies-configmap="+excludeGlobalConfigMap) {
+				configured = true
+			}
+		}
+		if !configured {
+			return fmt.Errorf("additive exclusion test requires a dedicated installation configured with --global-backup-volume-policies-configmap=%s", excludeGlobalConfigMap)
+		}
+		if err := CreateConfigMapFromYAMLData(e.Client.ClientGo, e.globalYamlConfig, excludeGlobalConfigMap, e.VeleroCfg.VeleroNamespace); err != nil {
+			return err
+		}
+		e.createdGlobalPolicy = true
 	}
 
 	By(fmt.Sprintf("Create configmap %s in namespace %s", e.cmName, e.VeleroCfg.VeleroNamespace), func() {
@@ -303,13 +315,69 @@ func (e *ExcludeFilesCase) CreateResources() error {
 
 func (e *ExcludeFilesCase) Backup() error {
 	if !e.expectBackupFail {
-		return e.TestCase.Backup()
+		if err := e.TestCase.Backup(); err != nil {
+			return err
+		}
+		return e.verifyTransport()
 	}
 
 	veleroCfg := e.GetTestCase().VeleroCfg
 	By("Start backup expected to fail validation ......", func() {
 		Expect(VeleroBackupExec(e.Ctx, veleroCfg.VeleroCLI, veleroCfg.VeleroNamespace, e.BackupName, e.BackupArgs)).NotTo(Succeed())
 	})
+	var backup velerov1api.Backup
+	if err := e.Client.Kubebuilder.Get(e.Ctx, client.ObjectKey{Namespace: e.VeleroCfg.VeleroNamespace, Name: e.BackupName}, &backup); err != nil {
+		return err
+	}
+	Expect(backup.Status.Phase).To(Equal(velerov1api.BackupPhaseFailedValidation))
+	Expect(strings.Join(backup.Status.ValidationErrors, " ")).To(ContainSubstring("exclude is not supported for data mover"))
+
+	return nil
+}
+
+func (e *ExcludeFilesCase) verifyTransport() error {
+	var backup velerov1api.Backup
+	key := client.ObjectKey{Namespace: e.VeleroCfg.VeleroNamespace, Name: e.BackupName}
+	if err := e.Client.Kubebuilder.Get(e.Ctx, key, &backup); err != nil {
+		return err
+	}
+	Expect(backup.Status.Phase).To(Equal(velerov1api.BackupPhaseCompleted))
+	options := []client.ListOption{client.InNamespace(key.Namespace), client.MatchingLabels{velerov1api.BackupNameLabel: key.Name}}
+	expected := []string{"/cache/*", "*.log"}
+	if e.globalYamlConfig != "" {
+		expected = []string{"*.tmp", "*.log", "!keep.tmp"}
+	}
+	var encoded string
+	if e.snapshotMoveData || e.snapshotNoMoveData {
+		var uploads velerov2alpha1.DataUploadList
+		if err := e.Client.Kubebuilder.List(e.Ctx, &uploads, options...); err != nil {
+			return err
+		}
+		if e.snapshotNoMoveData {
+			Expect(uploads.Items).To(BeEmpty())
+			return nil
+		}
+		Expect(uploads.Items).To(HaveLen(1))
+		encoded = uploads.Items[0].Spec.DataMoverConfig["Exclude"]
+	} else {
+		var backups velerov1api.PodVolumeBackupList
+		if err := e.Client.Kubebuilder.List(e.Ctx, &backups, options...); err != nil {
+			return err
+		}
+		Expect(backups.Items).To(HaveLen(1))
+		encoded = backups.Items[0].Spec.UploaderSettings["Exclude"]
+	}
+	var actual []string
+	Expect(json.Unmarshal([]byte(encoded), &actual)).To(Succeed())
+	Expect(actual).To(Equal(expected))
+	logs, err := backupLogsOutput(e.Ctx, e.VeleroCfg.VeleroCLI, key.Namespace, key.Name)
+	if err != nil {
+		return err
+	}
+	Expect(logs).To(ContainSubstring("effective data mover: velero-fs"))
+	for _, pattern := range expected {
+		Expect(logs).To(ContainSubstring(pattern))
+	}
 	return nil
 }
 
@@ -323,6 +391,7 @@ func (e *ExcludeFilesCase) Verify() error {
 		Expect(WaitForReadyDeployment(e.Client.ClientGo, ns, e.CaseBaseName)).To(Succeed())
 		podList, err := ListPods(e.Ctx, e.Client, ns)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(podList.Items).NotTo(BeEmpty())
 		volName := "vol-data"
 		for _, pod := range podList.Items {
 			for _, want := range e.presentFiles {
@@ -358,11 +427,12 @@ func (e *ExcludeFilesCase) Clean() error {
 		fmt.Println("Test case failed and fail fast is enabled. Skip resource clean up.")
 		return nil
 	}
-	if e.globalCMName != "" {
-		_ = DeleteConfigMap(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, e.globalCMName)
+	if e.createdGlobalPolicy {
+		Expect(DeleteConfigMap(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, excludeGlobalConfigMap)).To(Succeed())
+		e.createdGlobalPolicy = false
 	}
 	_ = DeleteConfigMap(e.Client.ClientGo, e.VeleroCfg.VeleroNamespace, e.cmName)
-	return e.GetTestCase().Clean()
+	return errors.Join(CleanupNamespaces(e.Ctx, e.Client, e.CaseBaseName), DeleteBackups(e.Ctx, []string{e.BackupName}, &e.VeleroCfg))
 }
 
 func (e *ExcludeFilesCase) writeFiles(namespace, volName string) error {

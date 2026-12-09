@@ -1063,9 +1063,7 @@ func TestGetMatchAction_PendingPVC(t *testing.T) {
 	}
 }
 
-func TestGetMatchAction_PVCWithoutPVLookupError(t *testing.T) {
-	// Test that when a PVC has a VolumeName but the PV doesn't exist,
-	// the function ignores the error and tries to match with PVC only
+func TestGetMatchAction_PVCWithoutPV(t *testing.T) {
 	resPolicies := &resourcepolicies.ResourcePolicies{
 		Version: "v1",
 		VolumePolicies: []resourcepolicies.VolumePolicy{
@@ -1105,12 +1103,14 @@ func TestGetMatchAction_PVCWithoutPVLookupError(t *testing.T) {
 		crClient: fakeClient,
 	}
 
-	// Should succeed even though PV lookup would fail
-	// because the function ignores PV lookup errors and uses PVC-only matching
 	action, err := b.getMatchAction(policies, pvc, volume)
 	require.NoError(t, err)
 	require.NotNil(t, action)
 	assert.Equal(t, resourcepolicies.Skip, action.Type)
+	pvc.Spec.VolumeName = "missing"
+	action, err = b.getMatchAction(policies, pvc, volume)
+	require.ErrorContains(t, err, "missing")
+	require.Nil(t, action)
 }
 
 func TestNewPodVolumeBackupExclude(t *testing.T) {

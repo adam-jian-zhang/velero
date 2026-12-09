@@ -520,6 +520,9 @@ type Policies struct {
 }
 
 func unmarshalResourcePolicies(yamlData *string) (*ResourcePolicies, error) {
+	if err := validateExcludeTypes(*yamlData); err != nil {
+		return nil, err
+	}
 	resPolicies := &ResourcePolicies{}
 	err := decodeStruct(strings.NewReader(*yamlData), resPolicies)
 	if err != nil {
@@ -681,14 +684,19 @@ func (p *Policies) GetMatchAction(res any) (*Action, error) {
 //     returning B_win.exclude alone.
 //     - Otherwise, effective = G_win.exclude ++ B_win.exclude.
 func (p *Policies) GetEffectiveExclude(res any) (patterns []string, dropped bool, err error) {
+	_, patterns, dropped, err = p.ResolveVolumePolicy(res)
+	return
+}
+
+// ResolveVolumePolicy selects both scope winners once for action and pattern composition.
+func (p *Policies) ResolveVolumePolicy(res any) (*Action, []string, bool, error) {
 	if p == nil {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	volume, err := parseVolumeFilterData(res)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-
 	n := len(p.volumePolicies)
 	globalCount := p.globalPolicyCount
 	if globalCount > n {
@@ -731,7 +739,7 @@ func (p *Policies) GetEffectiveExclude(res any) (patterns []string, dropped bool
 
 	if !actionHonorsExclude(winningAction) {
 		hasInherited := shouldInherit && (gWin != nil && len(gWin.exclude) > 0)
-		return nil, hasInherited, nil
+		return winningAction, nil, hasInherited, nil
 	}
 
 	// 5. Two-Level Overlay: Global baseline ++ Backup overlay
@@ -742,7 +750,7 @@ func (p *Policies) GetEffectiveExclude(res any) (patterns []string, dropped bool
 	if bWin != nil && len(bWin.exclude) > 0 {
 		effective = append(effective, bWin.exclude...)
 	}
-	return effective, false, nil
+	return winningAction, effective, false, nil
 }
 
 func (p *Policies) Validate() error {
@@ -750,7 +758,7 @@ func (p *Policies) Validate() error {
 		return fmt.Errorf("incompatible version number %s with supported version %s", p.version, currentSupportDataVersion)
 	}
 
-	for _, policy := range p.volumePolicies {
+	for i, policy := range p.volumePolicies {
 		if err := policy.action.validate(); err != nil {
 			return errors.WithStack(err)
 		}
@@ -760,7 +768,7 @@ func (p *Policies) Validate() error {
 			}
 		}
 		if err := policy.validate(); err != nil {
-			return errors.WithStack(err)
+			return fmt.Errorf("volumePolicies[%d]: %w", i, err)
 		}
 	}
 
@@ -876,9 +884,9 @@ func GetGlobalResourcePolicies(
 		return nil, fmt.Errorf("fail to validate global backup volume policies in ConfigMap %s/%s: %w", namespace, configMapName, err)
 	}
 
-	for _, vp := range policies.volumePolicies {
+	for i, vp := range policies.volumePolicies {
 		if vp.inheritExcludes != nil {
-			return nil, fmt.Errorf("invalid global backup volume policy in ConfigMap %s/%s: inheritExcludes is not supported on global policies as there is no higher policy baseline to inherit from", namespace, configMapName)
+			return nil, fmt.Errorf("invalid global backup volume policy in ConfigMap %s/%s: volumePolicies[%d].inheritExcludes is not supported on global policies as there is no higher policy baseline to inherit from", namespace, configMapName, i)
 		}
 	}
 

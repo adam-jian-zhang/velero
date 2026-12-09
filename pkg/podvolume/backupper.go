@@ -214,9 +214,10 @@ func resultsKey(ns, name string) string {
 
 func (b *backupper) volumeFilterData(pvc *corev1api.PersistentVolumeClaim, volume *corev1api.Volume) (resourcepolicies.VolumeFilterData, error) {
 	if pvc != nil {
-		// Ignore err, if the PV is not available (Pending/Lost PVC or PV fetch failed) - try matching with PVC only
-		// GetPVForPVC returns nil for all error cases
-		pv, _ := kube.GetPVForPVC(pvc, b.crClient)
+		pv, err := kube.GetPVForVolumePolicy(pvc, b.crClient)
+		if err != nil {
+			return resourcepolicies.VolumeFilterData{}, err
+		}
 		return resourcepolicies.NewVolumeFilterData(pv, nil, pvc), nil
 	}
 
@@ -333,19 +334,17 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 		var (
 			exclude        []string
 			excludeDropped bool
+			data           resourcepolicies.VolumeFilterData
 		)
 		if resPolicies != nil {
-			vfd, err := b.volumeFilterData(pvc, &volume)
+			var err error
+			data, err = b.volumeFilterData(pvc, &volume)
 			if err != nil {
 				errs = append(errs, errors.Wrapf(err, "error getting pv for volume %s", volumeName))
 				continue
 			}
-			action, err := resPolicies.GetMatchAction(vfd)
-			if err != nil {
-				errs = append(errs, errors.Wrapf(err, "error getting match action for volume %s", volumeName))
-				continue
-			}
-			exclude, excludeDropped, err = resPolicies.GetEffectiveExclude(vfd)
+			var action *resourcepolicies.Action
+			action, exclude, excludeDropped, err = resPolicies.ResolveVolumePolicy(data)
 			if err != nil {
 				errs = append(errs, errors.Wrapf(err, "error getting exclude patterns for volume %s", volumeName))
 				continue
@@ -358,10 +357,6 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 					actionType = string(action.Type)
 				}
 				log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s of pod %s/%s: winning action %q cannot filter source data", volumeName, pod.Namespace, pod.Name, actionType)
-			} else if len(exclude) > 0 {
-				// Log at the wiring point (server process) so the
-				// resolved list lands in the backup logs.
-				log.WithField("exclude", exclude).Infof("Resolved volume policy exclude patterns for volume %s of pod %s/%s (uploader: %s)", volumeName, pod.Namespace, pod.Name, b.uploaderType)
 			}
 
 			if action != nil && action.Type == resourcepolicies.Skip {
@@ -373,10 +368,16 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 
 		// hostPath volumes are not supported because they're not mounted into /var/lib/kubelet/pods, so our
 		// daemonset pod has no way to access their data.
-		isHostPath, err := isHostPathVolume(&volume, pvc, b.crClient)
-		if err != nil {
-			errs = append(errs, errors.Wrap(err, "error checking if volume is a hostPath volume"))
-			continue
+		isHostPath := volume.HostPath != nil
+		if resPolicies != nil {
+			isHostPath = isHostPath || (data.PersistentVolume != nil && data.PersistentVolume.Spec.HostPath != nil)
+		} else {
+			var err error
+			isHostPath, err = isHostPathVolume(&volume, pvc, b.crClient)
+			if err != nil {
+				errs = append(errs, errors.Wrap(err, "error checking if volume is a hostPath volume"))
+				continue
+			}
 		}
 		if isHostPath {
 			log.Warnf("Volume %s in pod %s/%s is a hostPath volume which is not supported for pod volume backup, skipping", volumeName, pod.Namespace, pod.Name)
@@ -401,10 +402,17 @@ func (b *backupper) BackupPodVolumes(backup *velerov1api.Backup, pod *corev1api.
 			continue
 		}
 
+		if len(exclude) > 0 && data.VolumeMode() == corev1api.PersistentVolumeBlock {
+			log.WithField("exclude", exclude).Warnf("Volume %s of pod %s/%s is a raw-block source; backing up the full volume without exclusions", volumeName, pod.Namespace, pod.Name)
+			exclude = nil
+		}
 		volumeBackup, err := newPodVolumeBackup(backup, pod, volume, b.uploaderType, pvc, exclude)
 		if err != nil {
 			errs = append(errs, errors.Wrapf(err, "error creating PodVolumeBackup for volume %s", volumeName))
 			continue
+		}
+		if len(exclude) > 0 {
+			log.WithField("exclude", exclude).Infof("Resolved volume policy exclude patterns for volume %s of pod %s/%s (effective data mover: velero-fs)", volumeName, pod.Namespace, pod.Name)
 		}
 		// the PVB must be added into the indexer before creating it in API server otherwise unexpected behavior may happen:
 		// the PVB may be handled very quickly by the controller and the informer handler will insert the PVB before "b.pvbIndexer.Add(volumeBackup)" runs,

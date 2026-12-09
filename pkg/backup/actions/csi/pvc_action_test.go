@@ -68,12 +68,16 @@ const testDriver = "csi.example.com"
 // when a specific resource type (VolumeSnapshot) is created.
 type errorInjectingClient struct {
 	crclient.Client
+	failUpload bool
 }
 
 // Create overrides the embedded client's Create method.
 func (c *errorInjectingClient) Create(ctx context.Context, obj crclient.Object, opts ...crclient.CreateOption) error {
 	// Check if the object being created is a VolumeSnapshot.
-	if _, ok := obj.(*snapshotv1api.VolumeSnapshot); ok {
+	if _, ok := obj.(*velerov2alpha1.DataUpload); ok && c.failUpload {
+		return errors.New("injected upload creation failure")
+	}
+	if _, ok := obj.(*snapshotv1api.VolumeSnapshot); ok && !c.failUpload {
 		// If it is, return our injected error instead of proceeding.
 		return errors.New("injected error on create")
 	}
@@ -81,8 +85,8 @@ func (c *errorInjectingClient) Create(ctx context.Context, obj crclient.Object, 
 	return c.Client.Create(ctx, obj, opts...)
 }
 
-// stubVolumeHelper is a test double for vhutil.VolumeHelper used to reach
-// Execute branches that validated volume policies cannot (Phase-2 exclude guard).
+// stubVolumeHelper supplies resolved actions and exclusions to test DataUpload
+// preparation independently of policy parsing, including incompatible results.
 type stubVolumeHelper struct {
 	snapshot       bool
 	dataMover      string
@@ -92,6 +96,9 @@ type stubVolumeHelper struct {
 
 func (s *stubVolumeHelper) ShouldPerformSnapshot(runtime.Unstructured, schema.GroupResource) (bool, error) {
 	return s.snapshot, nil
+}
+func (s *stubVolumeHelper) ResolveFSBackup(corev1api.Volume, corev1api.Pod) (bool, string, error) {
+	return false, "", nil
 }
 func (s *stubVolumeHelper) ShouldPerformFSBackup(corev1api.Volume, corev1api.Pod) (bool, error) {
 	return false, nil
@@ -112,29 +119,36 @@ func (s *stubVolumeHelper) GetEffectiveExclude(runtime.Unstructured, schema.Grou
 	return s.exclude, s.excludeDropped, nil
 }
 
+func (s *stubVolumeHelper) ResolveSnapshotPolicy(*corev1api.PersistentVolume, *corev1api.PersistentVolumeClaim, bool) (vhutil.SnapshotPolicy, error) {
+	return vhutil.SnapshotPolicy{Selected: s.snapshot, Mover: s.dataMover, Exclude: s.exclude, Dropped: s.excludeDropped}, nil
+}
+
 func TestExecute(t *testing.T) {
 	boolTrue := true
 	tests := []struct {
-		name                   string
-		backup                 *velerov1api.Backup
-		pvc                    *corev1api.PersistentVolumeClaim
-		pv                     *corev1api.PersistentVolume
-		sc                     *storagev1api.StorageClass
-		vsClass                *snapshotv1api.VolumeSnapshotClass
-		operationID            string
-		expectedErr            error
-		expectErr              bool // Use bool for cases where we just need to check for any error
-		expectedBackup         *velerov1api.Backup
-		expectedDataUpload     *velerov2alpha1.DataUpload
-		expectedPVC            *corev1api.PersistentVolumeClaim
-		resourcePolicy         *corev1api.ConfigMap
-		globalResourcePolicy   *corev1api.ConfigMap
-		extraObjects           []runtime.Object
-		failVSCreate           bool
-		skipVSReadyUpdate      bool // New flag to control VS readiness
-		expectedVSClassName    string
-		expectedErrContains    string
-		volumeHelper           vhutil.VolumeHelper
+		name                 string
+		backup               *velerov1api.Backup
+		pvc                  *corev1api.PersistentVolumeClaim
+		pv                   *corev1api.PersistentVolume
+		sc                   *storagev1api.StorageClass
+		vsClass              *snapshotv1api.VolumeSnapshotClass
+		operationID          string
+		expectedErr          error
+		expectErr            bool // Use bool for cases where we just need to check for any error
+		expectedBackup       *velerov1api.Backup
+		expectedDataUpload   *velerov2alpha1.DataUpload
+		expectedPVC          *corev1api.PersistentVolumeClaim
+		resourcePolicy       *corev1api.ConfigMap
+		globalResourcePolicy *corev1api.ConfigMap
+		extraObjects         []runtime.Object
+		failVSCreate         bool
+		failUpload           bool
+		groupMember          bool
+		skipVSReadyUpdate    bool // New flag to control VS readiness
+		expectedVSClassName  string
+		expectedErrContains  string
+		volumeHelper         vhutil.VolumeHelper
+
 		expectUnfilteredUpload bool
 		expectNoDataUpload     bool
 		expectNoVS             bool
@@ -143,6 +157,16 @@ func TestExecute(t *testing.T) {
 		{
 			name:   "Skip PVC BIA when backup is in finalizing phase",
 			backup: builder.ForBackup("velero", "test").Phase(velerov1api.BackupPhaseFinalizing).Result(),
+		},
+		{
+			name:                "Fail snapshot preparation for a pending PVC without an assigned PV",
+			backup:              builder.ForBackup("velero", "test").Result(),
+			pvc:                 builder.ForPersistentVolumeClaim("velero", "testPVC").StorageClass("testSC").Phase(corev1api.ClaimPending).Result(),
+			expectErr:           true,
+			expectedErrContains: "cannot snapshot PVC velero/testPVC: no assigned PV",
+			skipVSReadyUpdate:   true,
+			expectNoVS:          true,
+			expectNoDataUpload:  true,
 		},
 		{
 			name:         "Fail when creating volumesnapshot returns error",
@@ -483,6 +507,51 @@ func TestExecute(t *testing.T) {
 		raw.expectUnfilteredUpload = true
 		raw.expectLogContains = "raw-block source cannot filter source data"
 		tests = append(tests, raw)
+		for _, groupMember := range []bool{false, true} {
+			failed := base
+			failed.name = fmt.Sprintf("DataUpload failure with group membership %t", groupMember)
+			failed.failUpload = true
+			failed.groupMember = groupMember
+			failed.expectedDataUpload = nil
+			failed.expectedPVC = nil
+			failed.expectNoVS = !groupMember
+			failed.expectNoDataUpload = true
+			failed.expectErr = true
+			failed.expectedErrContains = "injected upload creation failure"
+			tests = append(tests, failed)
+		}
+		oversized := base
+		oversized.name = "oversized composed exclusions fail before creating a snapshot"
+		oversized.globalResourcePolicy = base.resourcePolicy.DeepCopy()
+		oversized.globalResourcePolicy.Name = "global"
+		policyData := `{"version":"v1","volumePolicies":[{"action":{"type":"snapshot"},"exclude":["` + strings.Repeat(`*.tmp","`, 64) + `*.tmp"]}]}`
+		oversized.globalResourcePolicy.Data["policy"] = policyData
+		oversized.resourcePolicy = base.resourcePolicy.DeepCopy()
+		oversized.resourcePolicy.Data["policy"] = policyData
+		oversized.backup = base.backup.DeepCopy()
+		oversized.backup.Annotations = map[string]string{velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation: "global"}
+		oversized.expectedDataUpload = nil
+		oversized.expectedPVC = nil
+		oversized.expectNoVS = true
+		oversized.expectNoDataUpload = true
+		oversized.skipVSReadyUpdate = true
+		oversized.expectErr = true
+		oversized.expectedErrContains = "130 patterns"
+		tests = append(tests, oversized)
+		snapshotOnly := base
+		snapshotOnly.name = "snapshot-only reports inherited exclusions dropped by block action"
+		snapshotOnly.backup = base.backup.DeepCopy()
+		snapshotOnly.backup.Spec.SnapshotMoveData = ptr.To(false)
+		snapshotOnly.globalResourcePolicy = base.resourcePolicy.DeepCopy()
+		snapshotOnly.globalResourcePolicy.Name = "global"
+		snapshotOnly.backup.Annotations = map[string]string{velerov1api.GlobalBackupVolumePolicyConfigMapAnnotation: "global"}
+		snapshotOnly.resourcePolicy = base.resourcePolicy.DeepCopy()
+		snapshotOnly.resourcePolicy.Data["policy"] = `{"version":"v1","volumePolicies":[{"action":{"type":"snapshot","parameters":{"dataMover":"velero-block"}},"exclude":[]}]}`
+		snapshotOnly.expectedDataUpload = nil
+		snapshotOnly.expectNoDataUpload = true
+		snapshotOnly.expectLogContains = "exclusions from global baseline were dropped"
+		tests = append(tests, snapshotOnly)
+
 		break
 	}
 
@@ -514,9 +583,9 @@ func TestExecute(t *testing.T) {
 			objects = append(objects, tc.extraObjects...)
 
 			var crClient crclient.Client
-			if tc.failVSCreate {
+			if tc.failVSCreate || tc.failUpload {
 				realFakeClient := velerotest.NewFakeControllerRuntimeClient(t, objects...)
-				crClient = &errorInjectingClient{Client: realFakeClient}
+				crClient = &errorInjectingClient{Client: realFakeClient, failUpload: tc.failUpload}
 			} else {
 				crClient = velerotest.NewFakeControllerRuntimeClient(t, objects...)
 			}
@@ -564,6 +633,9 @@ func TestExecute(t *testing.T) {
 					vsList.Items[0].Status = &snapshotv1api.VolumeSnapshotStatus{
 						BoundVolumeSnapshotContentName: &vscName,
 						ReadyToUse:                     &readyToUse,
+					}
+					if tc.groupMember {
+						vsList.Items[0].Status.VolumeGroupSnapshotName = ptr.To("group")
 					}
 					err = pvcBIA.crClient.Update(t.Context(), &vsList.Items[0])
 					reconcileErrCh <- err
@@ -635,6 +707,11 @@ func TestExecute(t *testing.T) {
 				vsList := new(snapshotv1api.VolumeSnapshotList)
 				require.NoError(t, crClient.List(t.Context(), vsList, &crclient.ListOptions{Namespace: tc.pvc.Namespace}))
 				assert.Empty(t, vsList.Items, "VolumeSnapshot should be deleted when exclude is rejected")
+			}
+			if tc.groupMember {
+				var snapshots snapshotv1api.VolumeSnapshotList
+				require.NoError(t, crClient.List(t.Context(), &snapshots))
+				require.Len(t, snapshots.Items, 1)
 			}
 			if tc.expectLogContains != "" {
 				found := false

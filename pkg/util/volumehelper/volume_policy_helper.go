@@ -29,8 +29,19 @@ type PVCMustInclusionTracker interface {
 	IsPVCIncluded(namespace, pvcName string) bool
 }
 
+// SnapshotPolicy contains the routing and uploader settings for a single resolved source.
+type SnapshotPolicy struct {
+	Selected bool
+	Mover    string
+	Class    string
+	Exclude  []string
+	Dropped  bool
+}
 type VolumeHelper interface {
+	ResolveSnapshotPolicy(pv *corev1api.PersistentVolume, pvc *corev1api.PersistentVolumeClaim, movement bool) (SnapshotPolicy, error)
 	ShouldPerformSnapshot(obj runtime.Unstructured, groupResource schema.GroupResource) (bool, error)
+	// ResolveFSBackup also reports the selected action that dropped inherited exclusions.
+	ResolveFSBackup(volume corev1api.Volume, pod corev1api.Pod) (selected bool, droppedAction string, err error)
 	ShouldPerformFSBackup(volume corev1api.Volume, pod corev1api.Pod) (bool, error)
 	ShouldPerformCustomAction(obj runtime.Unstructured, groupResource schema.GroupResource, matchParams map[string]any) (bool, error)
 	GetActionParameters(obj runtime.Unstructured, groupResource schema.GroupResource) (bool, string, map[string]any, error)

@@ -28,7 +28,7 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
 	storagev1api "k8s.io/api/storage/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -167,7 +167,7 @@ func (p *pvcBackupItemAction) validatePVCAndPV(
 ) (
 	valid bool,
 	updateItem runtime.Unstructured,
-	fsType string,
+	pv *corev1api.PersistentVolume,
 	err error,
 ) {
 	updateItem = item
@@ -176,7 +176,7 @@ func (p *pvcBackupItemAction) validatePVCAndPV(
 	if pvc.Spec.StorageClassName == nil {
 		return false,
 			updateItem,
-			"",
+			nil,
 			errors.Errorf(
 				"Cannot snapshot PVC %s/%s, PVC has no storage class.",
 				pvc.Namespace, pvc.Name)
@@ -188,11 +188,14 @@ func (p *pvcBackupItemAction) validatePVCAndPV(
 	)
 
 	// Do nothing if this is not a CSI provisioned volume
-	pv, err := kubeutil.GetPVForPVC(&pvc, p.crClient)
+	pv, err = kubeutil.GetPVForVolumePolicy(&pvc, p.crClient)
 	if err != nil {
-		return false, updateItem, "", errors.WithStack(err)
+		return false, updateItem, nil, errors.WithStack(err)
 	}
 
+	if pv == nil {
+		return false, updateItem, nil, errors.Errorf("cannot snapshot PVC %s/%s: no assigned PV", pvc.Namespace, pvc.Name)
+	}
 	if pv.Spec.PersistentVolumeSource.CSI == nil {
 		p.log.Infof(
 			"Skipping PVC %s/%s, associated PV %s is not a CSI volume",
@@ -205,10 +208,10 @@ func (p *pvcBackupItemAction) validatePVCAndPV(
 			})
 		data, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&pvc)
 		updateItem = &unstructured.Unstructured{Object: data}
-		return false, updateItem, "", err
+		return false, updateItem, nil, err
 	}
 
-	return true, updateItem, pv.Spec.PersistentVolumeSource.CSI.FSType, nil
+	return true, updateItem, pv, nil
 }
 
 func (p *pvcBackupItemAction) createVolumeSnapshot(
@@ -311,7 +314,7 @@ func (p *pvcBackupItemAction) Execute(
 		return nil, nil, "", nil, errors.WithStack(err)
 	}
 
-	valid, item, fsType, err := p.validatePVCAndPV(
+	valid, item, pv, err := p.validatePVCAndPV(
 		pvc,
 		item,
 	)
@@ -333,44 +336,47 @@ func (p *pvcBackupItemAction) Execute(
 		return nil, nil, "", nil, err
 	}
 
-	shouldSnapshot, err := vh.ShouldPerformSnapshot(
-		item,
-		kuberesource.PersistentVolumeClaims,
-	)
+	moving := boolptr.IsSetToTrue(backup.Spec.SnapshotMoveData)
+	decision, err := vh.ResolveSnapshotPolicy(pv, &pvc, moving)
 	if err != nil {
 		return nil, nil, "", nil, err
 	}
-	if !shouldSnapshot {
-		if _, excludeDropped, excludeErr := vh.GetEffectiveExclude(item, kuberesource.PersistentVolumeClaims, false); excludeErr == nil && excludeDropped {
-			winningAction := "skip"
-			if matched, act, _, _ := vh.GetActionParameters(item, kuberesource.PersistentVolumeClaims); matched {
-				winningAction = act
-			}
-			p.log.Warnf("Volume policy exclusions from global baseline were dropped for volume %s: winning action %q cannot filter source data", pvc.Name, winningAction)
-		}
+	if !decision.Selected {
 		p.log.Debugf("CSI plugin skip snapshot for PVC %s according to the VolumeHelper setting.",
 			pvc.Namespace+"/"+pvc.Name)
 		return nil, nil, "", nil, err
 	}
 
+	exclude, excludeDropped := decision.Exclude, decision.Dropped
+	policySnapshotClass, dataMoverFromVolumePolicy := decision.Class, decision.Mover
+	if policySnapshotClass != "" {
+		p.log.Infof("Volume policy specifies snapshotClass=%s for PVC %s/%s", policySnapshotClass, pvc.Namespace, pvc.Name)
+	}
+
+	effectiveMover := backup.Spec.DataMover
+	if dataMoverFromVolumePolicy != "" {
+		effectiveMover = dataMoverFromVolumePolicy
+	}
 	// validate that the node-agent daemonset is ready when snapshot data movement with
 	// the built-in data mover is requested. Without this, the DataUpload CR will be
 	// created but never processed (the DataUpload controller runs inside node-agent),
 	// causing the backup to hang until itemOperationTimeout expires.
-	if boolptr.IsSetToTrue(backup.Spec.SnapshotMoveData) && datamover.IsBuiltInDataMover(backup.Spec.DataMover) {
+	if moving && datamover.IsBuiltInDataMover(effectiveMover) {
 		if err := nodeagent.IsReady(ctx, backup.Namespace, p.crClient); err != nil {
 			p.log.WithError(err).Error("cannot perform snapshot data movement without running node-agent pods")
 			return nil, nil, "", nil, errors.Wrap(err, "CSI PVC BIA cannot proceed: node-agent is not ready for snapshot data movement")
 		}
 	}
 
-	policySnapshotClass, scErr := vh.GetSnapshotClass(item, kuberesource.PersistentVolumeClaims)
-	if scErr != nil {
-		p.log.WithError(scErr).Warn("failed to get snapshotClass from volume policy, proceeding without it")
-	} else if policySnapshotClass != "" {
-		p.log.Infof("Volume policy specifies snapshotClass=%s for PVC %s/%s", policySnapshotClass, pvc.Namespace, pvc.Name)
+	if moving {
+		if err := resourcepolicies.ValidateExcludeForDataMover(exclude, effectiveMover); err != nil {
+			p.log.WithField("pvc", pvc.Namespace+"/"+pvc.Name).WithError(err).WithField("exclude", exclude).Warn("Volume policy exclude patterns are ignored: the effective data mover cannot filter source data; backing up the full volume without exclusions")
+			exclude = nil
+		}
+		if err := uploaderUtil.ValidateExclude(exclude); err != nil {
+			return item, nil, "", nil, errors.Wrapf(err, "prepare exclusions for PVC %s/%s", pvc.Namespace, pvc.Name)
+		}
 	}
-
 	vs, err := p.getVolumeSnapshotReference(ctx, pvc, backup, policySnapshotClass)
 	if err != nil {
 		return nil, nil, "", nil, err
@@ -418,39 +424,12 @@ func (p *pvcBackupItemAction) Execute(
 			"Backup":         backup.Name,
 		})
 
-		dataMoverFromVolumePolicy := vh.GetDataMoverFromActionParameters(item, kuberesource.PersistentVolumeClaims)
-
-		exclude, excludeDropped, excludeErr := vh.GetEffectiveExclude(item, kuberesource.PersistentVolumeClaims, true)
-		if excludeErr != nil {
-			dataUploadLog.WithError(excludeErr).Error("failed to get exclude patterns from volume policies")
-			if deleteErr := p.crClient.Delete(ctx, vs); deleteErr != nil {
-				if !apierrors.IsNotFound(deleteErr) {
-					dataUploadLog.WithError(deleteErr).Error("fail to delete VolumeSnapshot")
-				}
-			}
-			return item, nil, "", nil, nil
-		}
-
-		effectiveMover := backup.Spec.DataMover
-		if dataMoverFromVolumePolicy != "" {
-			effectiveMover = dataMoverFromVolumePolicy
-		}
-		if err := resourcepolicies.ValidateExcludeForDataMover(exclude, effectiveMover); err != nil {
-			dataUploadLog.WithError(err).WithField("exclude", exclude).Warn("Volume policy exclude patterns are ignored: the effective data mover cannot filter source data; backing up the full volume")
-			exclude = nil
-		}
-
 		if excludeDropped {
-			// Inherited exclude patterns are dropped when the
-			// winning action cannot honor exclusions (skip/custom/velero-block).
-			winningAction := effectiveMover
-			if matched, act, _, _ := vh.GetActionParameters(item, kuberesource.PersistentVolumeClaims); matched {
-				winningAction = act
-				if act == string(resourcepolicies.Snapshot) && effectiveMover != "" {
-					winningAction = effectiveMover
-				}
+			reason := fmt.Sprintf("selected data mover %q", effectiveMover)
+			if effectiveMover != datamover.DataMoverTypeVeleroBlock {
+				reason = "raw-block source"
 			}
-			dataUploadLog.Warnf("Volume policy exclusions from global baseline were dropped for volume %s: winning action %q cannot filter source data", pvc.Name, winningAction)
+			dataUploadLog.Warnf("Volume policy exclusions from global baseline were dropped for PVC %s/%s: %s cannot filter source data; backing up the full volume without exclusions", pvc.Namespace, pvc.Name, reason)
 		} else if len(exclude) > 0 {
 			// Log at the wiring point (server process) so the
 			// resolved list lands in the backup logs.
@@ -467,26 +446,13 @@ func (p *pvcBackupItemAction) Execute(
 			&pvc,
 			operationID,
 			vsc,
-			fsType,
+			pv.Spec.CSI.FSType,
 			dataMoverFromVolumePolicy,
 			exclude,
 		)
 		if err != nil {
-			dataUploadLog.WithError(err).Error("failed to submit DataUpload")
-
-			// External-snapshotter blocks deletion of a VGS member while its
-			// parent still exists. Terminal VGS cleanup will release it.
-			if vs.Status != nil && vs.Status.VolumeGroupSnapshotName != nil {
-				dataUploadLog.Warn("deferring VGS member VolumeSnapshot deletion until VGS cleanup")
-			} else if deleteErr := p.crClient.Delete(ctx, vs); deleteErr != nil {
-				if !apierrors.IsNotFound(deleteErr) {
-					dataUploadLog.WithError(deleteErr).Error("fail to delete VolumeSnapshot")
-				}
-			}
-
-			// Return without modification to not fail the backup,
-			// and the above error log makes the backup partially fail.
-			return item, nil, "", nil, nil
+			csi.CleanupVolumeSnapshot(ctx, vs, p.crClient, dataUploadLog)
+			return item, nil, "", nil, errors.Wrapf(err, "submit DataUpload for PVC %s/%s", pvc.Namespace, pvc.Name)
 		} else {
 			itemToUpdate = []velero.ResourceIdentifier{
 				{
@@ -509,8 +475,8 @@ func (p *pvcBackupItemAction) Execute(
 		// No data movement: no uploader runs for this volume, so volume policy
 		// exclude patterns cannot be applied. Warn instead of silently capturing
 		// an unfiltered snapshot; the backup stays Completed.
-		if exclude, _, excludeErr := vh.GetEffectiveExclude(item, kuberesource.PersistentVolumeClaims, false); excludeErr != nil {
-			p.log.WithError(excludeErr).Warn("failed to get exclude patterns from volume policies")
+		if excludeDropped {
+			p.log.Warnf("Volume policy exclusions from global baseline were dropped for PVC %s/%s: selected mover %s cannot filter source data in a full CSI snapshot", pvc.Namespace, pvc.Name, effectiveMover)
 		} else if len(exclude) > 0 {
 			p.log.WithField("exclude", exclude).Warnf(
 				"Volume policy exclude patterns are not applied to PVC %s/%s: the backup does not have SnapshotMoveData enabled, so the volume is captured as a full CSI snapshot",

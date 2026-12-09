@@ -555,7 +555,7 @@ var _ = Describe(
 )
 var _ = Describe(
 	"Velero test on additive exclude across matching Volume Policy rules",
-	Label("ResourceFiltering", "ResourcePolicies", "FSBackup", "ExcludeFiles"),
+	Label("ResourceFiltering", "ResourcePolicies", "FSBackup", "ExcludeFiles", "GlobalExclusionPolicy"),
 	ExcludeFilesAdditiveTest,
 )
 var _ = Describe(
