@@ -3354,6 +3354,65 @@ volumePolicies:
 	assert.Contains(t, err.Error(), "inheritExcludes is not supported on global policies")
 }
 
+// TestExcludeStructureThroughLoaders verifies that the original YAML node types of
+// exclude/inheritExcludes are checked in both policy scopes, and that rules that
+// can never win are still validated.
+func TestExcludeStructureThroughLoaders(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		for _, tc := range []struct {
+			fields string
+			valid  bool
+		}{
+			{`exclude: ["*.tmp", "!keep.tmp"]`, true},
+			{`exclude: []`, true},
+			{`exclude: [123]`, false},
+			{`exclude: [true]`, false},
+			{`exclude: [null]`, false},
+			{`exclude: ["a", ~]`, false},
+			{`exclude: [{path: cache}]`, false},
+			{`exclude: null`, false},
+			{`exclude: "*.tmp"`, false},
+			{`exclude: [" "]`, false},
+			{`inheritExcludes: null`, false},
+			{`inheritExcludes: yes`, false},
+			{`inheritExcludes: "false"`, false},
+			{`inheritExcludes: false`, !global},
+		} {
+			t.Run(fmt.Sprintf("global=%t/%s", global, tc.fields), func(t *testing.T) {
+				// The second rule can never win, but it must still be validated.
+				data := "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: fs-backup}\n- conditions: {}\n  action: {type: fs-backup}\n  " + tc.fields + "\n"
+				client := velerotest.NewFakeControllerRuntimeClient(t, globalPolicyConfigMap("policy", data))
+				var err error
+				if global {
+					_, err = GetGlobalResourcePolicies(client, "velero", "policy", logrus.New())
+				} else {
+					_, err = GetResourcePoliciesFromBackupWithGlobal(backupWithPolicy("policy"), client, "", "velero", logrus.New())
+				}
+				if tc.valid {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+			})
+		}
+
+		// An empty list is accepted on every action.
+		for _, action := range []string{"skip", "custom", "fs-backup", "snapshot"} {
+			t.Run(fmt.Sprintf("global=%t/empty exclude on %s", global, action), func(t *testing.T) {
+				data := "version: v1\nvolumePolicies:\n- conditions: {}\n  action: {type: " + action + "}\n  exclude: []\n"
+				client := velerotest.NewFakeControllerRuntimeClient(t, globalPolicyConfigMap("policy", data))
+				var err error
+				if global {
+					_, err = GetGlobalResourcePolicies(client, "velero", "policy", logrus.New())
+				} else {
+					_, err = GetResourcePoliciesFromBackupWithGlobal(backupWithPolicy("policy"), client, "", "velero", logrus.New())
+				}
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
 func TestActionGetDataMover(t *testing.T) {
 	testCases := []struct {
 		name              string
