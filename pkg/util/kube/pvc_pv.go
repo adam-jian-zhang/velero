@@ -630,6 +630,15 @@ func GetPVForPVC(
 	return pv, nil
 }
 
+// PVLookupMustSucceed reports whether a failed PV lookup for the claim must be
+// treated as an error rather than falling back to PVC-only policy matching.
+// Only a Bound claim with an assigned PV qualifies: for it, a missing PV
+// would silently change which volume policy matches. Pending and Lost claims
+// legitimately have no readable PV and keep PVC-only matching.
+func PVLookupMustSucceed(pvc *corev1api.PersistentVolumeClaim) bool {
+	return pvc != nil && pvc.Status.Phase == corev1api.ClaimBound && pvc.Spec.VolumeName != ""
+}
+
 func GetPVCForPodVolume(vol *corev1api.Volume, pod *corev1api.Pod, crClient crclient.Client) (*corev1api.PersistentVolumeClaim, error) {
 	if vol.PersistentVolumeClaim == nil {
 		return nil, errors.Errorf("volume %s/%s has no PVC associated with it", pod.Namespace, vol.Name)

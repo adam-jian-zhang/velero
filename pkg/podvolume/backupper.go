@@ -214,9 +214,17 @@ func resultsKey(ns, name string) string {
 
 func (b *backupper) volumeFilterData(pvc *corev1api.PersistentVolumeClaim, volume *corev1api.Volume) (resourcepolicies.VolumeFilterData, error) {
 	if pvc != nil {
-		// Ignore err, if the PV is not available (Pending/Lost PVC or PV fetch failed) - try matching with PVC only
-		// GetPVForPVC returns nil for all error cases
-		pv, _ := kube.GetPVForPVC(pvc, b.crClient)
+		pv, err := kube.GetPVForPVC(pvc, b.crClient)
+		if err != nil {
+			// A Bound claim with an assigned PV must not be matched without its PV
+			// metadata: PV-based conditions would be skipped and a different policy
+			// (with different exclusions) could win. Pending/Lost claims have no
+			// readable PV, so they are matched with PVC-only conditions.
+			if kube.PVLookupMustSucceed(pvc) {
+				return resourcepolicies.VolumeFilterData{}, err
+			}
+			pv = nil
+		}
 		return resourcepolicies.NewVolumeFilterData(pv, nil, pvc), nil
 	}
 
