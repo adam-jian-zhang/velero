@@ -155,8 +155,11 @@ func (v *volPolicy) validate() error {
 				return fmt.Errorf("%s must not contain empty entries", ExcludeParameter)
 			}
 		}
-		if err := v.validateExcludeForAction(); err != nil {
-			return err
+		// An empty list is equivalent to omitting the field on every action.
+		if len(v.exclude) > 0 {
+			if err := v.validateExcludeForAction(); err != nil {
+				return err
+			}
 		}
 	}
 	if v.inheritExcludes != nil {
@@ -206,4 +209,49 @@ func (v *volPolicy) validateInheritExcludesForAction() error {
 	default:
 		return fmt.Errorf("%s is not supported for action type %q", InheritExcludesParameter, v.action.Type)
 	}
+}
+
+// validateExcludeYAML checks the original YAML node types of the exclude and
+// inheritExcludes fields. Typed decoding would otherwise coerce numbers into
+// strings, drop null entries, and accept YAML 1.1 booleans such as "yes".
+//
+// The document is decoded into a shape that only knows these two fields, kept
+// as raw yaml.Node values; the decoder resolves merge keys and a field that is
+// absent leaves a zero Node (Kind == 0).
+func validateExcludeYAML(data string) error {
+	var shape struct {
+		VolumePolicies []struct {
+			Exclude         yaml.Node `yaml:"exclude"`
+			InheritExcludes yaml.Node `yaml:"inheritExcludes"`
+		} `yaml:"volumePolicies"`
+	}
+	if err := yaml.Unmarshal([]byte(data), &shape); err != nil {
+		// Malformed documents are reported by the typed decoder.
+		return nil
+	}
+	// A node may be an alias (*anchor); judge the node it refers to.
+	resolve := func(n yaml.Node) yaml.Node {
+		for n.Kind == yaml.AliasNode {
+			n = *n.Alias
+		}
+		return n
+	}
+	for i, rule := range shape.VolumePolicies {
+		if exclude := resolve(rule.Exclude); exclude.Kind != 0 {
+			if exclude.Kind != yaml.SequenceNode {
+				return fmt.Errorf("volumePolicies[%d].%s must be a list of YAML strings", i, ExcludeParameter)
+			}
+			for j, entry := range exclude.Content {
+				if entry := resolve(*entry); entry.Kind != yaml.ScalarNode || entry.Tag != "!!str" {
+					return fmt.Errorf("volumePolicies[%d].%s[%d] must be a YAML string", i, ExcludeParameter, j)
+				}
+			}
+		}
+		if inherit := resolve(rule.InheritExcludes); inherit.Kind != 0 {
+			if inherit.Kind != yaml.ScalarNode || inherit.Tag != "!!bool" || (inherit.Value != "true" && inherit.Value != "false") {
+				return fmt.Errorf("volumePolicies[%d].%s must be a YAML boolean (true or false)", i, InheritExcludesParameter)
+			}
+		}
+	}
+	return nil
 }

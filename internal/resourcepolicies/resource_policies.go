@@ -520,6 +520,9 @@ type Policies struct {
 }
 
 func unmarshalResourcePolicies(yamlData *string) (*ResourcePolicies, error) {
+	if err := validateExcludeYAML(*yamlData); err != nil {
+		return nil, err
+	}
 	resPolicies := &ResourcePolicies{}
 	err := decodeStruct(strings.NewReader(*yamlData), resPolicies)
 	if err != nil {
