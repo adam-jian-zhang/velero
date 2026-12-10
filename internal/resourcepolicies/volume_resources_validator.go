@@ -226,8 +226,7 @@ func validateExcludeYAML(data string) error {
 		} `yaml:"volumePolicies"`
 	}
 	if err := yaml.Unmarshal([]byte(data), &shape); err != nil {
-		// Malformed documents are reported by the typed decoder.
-		return nil
+		return nil //nolint:nilerr // Malformed documents are reported by the typed decoder.
 	}
 	// A node may be an alias (*anchor); judge the node it refers to.
 	resolve := func(n yaml.Node) yaml.Node {
