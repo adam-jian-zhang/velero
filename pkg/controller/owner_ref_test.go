@@ -82,7 +82,8 @@ func TestOwnerRefControllerConfigurationActivation(t *testing.T) {
 		{name: "Job per-restore", delta: map[string]string{"inScope": "- group: batch\n  kind: Job"}, wantActive: true, wantJob: true},
 		{name: "batch group", baseline: map[string]string{"inScope": "- group: batch"}, wantActive: true, wantJob: true},
 		{name: "Job excluded", baseline: map[string]string{"inScope": "- group: batch\n  kind: Job"}, delta: map[string]string{"outOfScope": "- group: batch\n  kind: Job"}},
-		{name: "Namespace baseline", baseline: map[string]string{"inScope": "- kind: Namespace"}, expected: "per-restore opt-in"},
+		{name: "Namespace baseline", baseline: map[string]string{"inScope": "- kind: Namespace"}, wantActive: true, wantNamespace: true},
+		{name: "Namespace baseline excluded", baseline: map[string]string{"inScope": "- kind: Namespace"}, delta: map[string]string{"outOfScope": "- kind: Namespace"}},
 		{name: "invalid baseline", baseline: map[string]string{"inScope": "["}, expected: "invalid"},
 		{name: "invalid per-restore", delta: map[string]string{"inScope": "["}, expected: "invalid"},
 		{name: "missing per-restore", missingDelta: true, expected: "load ownerRefConfigMap"},
@@ -252,7 +253,7 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 					}
 					require.NotNil(t, req.OwnerRefRelink)
 					req.OwnerRefRelink.Register("parent-backup", ownerref.UIDMappingRecord{LiveUID: "parent-live", GroupKind: schema.GroupKind{Kind: "ConfigMap"}, APIVersion: "v1", Name: "parent", Namespace: "work"})
-					req.OwnerRefRelink.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Namespace: "work", Name: child.Name, RestoredUID: child.UID, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "parent", UID: "parent-backup"}}})
+					req.OwnerRefRelink.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Namespace: "work", Name: child.Name, RestoredUID: child.UID, OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "parent", UID: "parent-backup"}}})
 				}}, c, logger, logrus.InfoLevel, factory, getter, metrics.NewServerMetrics(), logging.FormatText, time.Hour, time.Hour, false, api, resourceTimeout, relinkTimeout, "")
 				if !dormant || failure == "empty selection" {
 					r.ownerRefConfigMap = scope.Name

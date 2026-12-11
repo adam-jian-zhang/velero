@@ -2,7 +2,6 @@
 # --owner-ref-configmap=velero-ownerref-config
 # The ConfigMap name has no special meaning; applying it alone does not activate relinking.
 # No feature flag is required. An empty effective selection keeps relinking dormant.
-# Only Namespace children require explicit per-restore inScope selection.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,6 +15,11 @@ data:
     - group: infrastructure.cluster.x-k8s.io
     - group: ipam.cluster.x-k8s.io
     - group: addons.cluster.x-k8s.io
+    # Optionally enable Namespace ownership relinking for restores using this baseline.
+    # Owner deletion can delete the Namespace and all its contents.
+    # Per-restore outOfScope can exclude Namespaces again.
+    # - group: ""
+    #   kind: Namespace
     # Optionally enable PVC ownership relinking for restores using this baseline.
     # Owner deletion can delete the PVC and backing storage, depending on reclaim policy.
     # Per-restore outOfScope can exclude PVCs again.

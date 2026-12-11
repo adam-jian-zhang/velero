@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/velero-io/velero/internal/ownerref"
@@ -40,26 +41,39 @@ import (
 	"github.com/velero-io/velero/pkg/util/results"
 )
 
-func namespaceOwnerRefState(t *testing.T, child *corev1api.Namespace) *ownerref.OwnerRefRelinkState {
+func namespaceOwnerRefState(t *testing.T, child *corev1api.Namespace, refs ...metav1.OwnerReference) *ownerref.OwnerRefRelinkState {
 	t.Helper()
 	scope := ownerref.NewScope()
 	require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace"}}, false))
 	state := ownerref.NewState(scope)
+	if len(refs) == 0 {
+		refs = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}
+	}
 	// The owner is registered after the child was queued.
 	state.Enqueue(ownerref.OwnerPatchRequest{
 		Version: "v1", Kind: "Namespace", Name: child.Name, RestoredUID: child.UID,
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}},
+		OriginalOwnerReferences: refs,
 	})
 	state.Register("root-old", ownerref.UIDMappingRecord{LiveUID: "root-new", GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: "root"})
 	return state
 }
 
 func TestOwnerRefNamespacePatchAndIdentity(t *testing.T) {
-	for _, mode := range []string{"success", "replacement", "replacement after conflict", "missing UID", "forbidden"} {
+	for _, mode := range []string{"success", "replacement", "replacement after conflict", "missing UID", "forbidden", "adopted", "adopted with other owner", "replacement adopted"} {
 		t.Run(mode, func(t *testing.T) {
 			child := &corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "created-work", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "live-owner", UID: "live-owner-uid"}}}}
-			state := namespaceOwnerRefState(t, child)
-			if mode == "replacement" {
+			adopted := mode == "adopted" || mode == "adopted with other owner" || mode == "replacement adopted"
+			incoming := []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}
+			if adopted {
+				child.OwnerReferences[0].Controller = ptr.To(true)
+				incoming[0].Controller = ptr.To(true)
+			}
+			if mode == "adopted with other owner" {
+				incoming = append(incoming, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "other-root", UID: "other-root-old"})
+			}
+			state := namespaceOwnerRefState(t, child, incoming...)
+			state.Register("other-root-old", ownerref.UIDMappingRecord{LiveUID: "other-root-new", GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: "other-root"})
+			if mode == "replacement" || mode == "replacement adopted" {
 				child.UID = "replacement"
 			}
 			if mode == "missing UID" {
@@ -78,11 +92,12 @@ func TestOwnerRefNamespacePatchAndIdentity(t *testing.T) {
 				if mode == "forbidden" {
 					return apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, obj.GetName(), fmt.Errorf("denied"))
 				}
-				if mode == "replacement after conflict" {
+				if mode == "replacement after conflict" && patches == 1 {
 					require.NoError(t, base.Delete(ctx, child))
 					replacement := child.DeepCopy()
 					replacement.UID = "replacement"
 					replacement.ResourceVersion = ""
+					replacement.Annotations = map[string]string{"concurrent": "preserved"}
 					require.NoError(t, base.Create(ctx, replacement))
 					return apierrors.NewConflict(schema.GroupResource{Resource: "namespaces"}, child.Name, fmt.Errorf("replaced"))
 				}
@@ -91,26 +106,52 @@ func TestOwnerRefNamespacePatchAndIdentity(t *testing.T) {
 			// A failed Namespace must not prevent another child from being patched.
 			other := &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "work", UID: "other-uid"}}
 			require.NoError(t, base.Create(t.Context(), other))
-			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Name: other.Name, Namespace: other.Namespace, RestoredUID: other.UID, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}})
+			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Name: other.Name, Namespace: other.Namespace, RestoredUID: other.UID, OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-old"}}})
 			r := newOwnerRefRestore()
 			warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, r, state)
-			assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+			assert.Equal(t, mode != "success" && mode != "forbidden", !warnings.IsEmpty(), "%+v", warnings)
+			if mode == "replacement" || mode == "replacement after conflict" || mode == "replacement adopted" || mode == "missing UID" {
+				require.NotEmpty(t, warnings.Cluster)
+				expectedUID, observedUID := "created-work", "replacement"
+				if mode == "missing UID" {
+					expectedUID, observedUID = "", "created-work"
+				}
+				assert.Contains(t, warnings.Cluster[0], fmt.Sprintf("relinking replacement child: originally created UID %s, current UID %s", expectedUID, observedUID))
+			}
+			if adopted {
+				require.NotEmpty(t, warnings.Cluster)
+				assert.Contains(t, warnings.Cluster[len(warnings.Cluster)-1], "skipping incoming controlling ownerReference")
+			}
 			loaded := &corev1api.Namespace{}
 			require.NoError(t, base.Get(t.Context(), client.ObjectKey{Name: child.Name}, loaded))
-			if mode == "success" {
+			if mode != "forbidden" {
 				assert.True(t, errs.IsEmpty(), "%+v", errs)
-				assert.Equal(t, 2, r.Status.OwnerRefsRelinked)
-				require.Len(t, loaded.OwnerReferences, 2)
-				assert.Equal(t, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-new"}, loaded.OwnerReferences[1])
+				if adopted && mode != "adopted with other owner" {
+					assert.Equal(t, 1, r.Status.OwnerRefsRelinked)
+					assert.Zero(t, patches)
+					assert.Equal(t, child.OwnerReferences, loaded.OwnerReferences)
+				} else {
+					assert.Equal(t, 2, r.Status.OwnerRefsRelinked)
+					require.Len(t, loaded.OwnerReferences, 2)
+					assert.Equal(t, child.OwnerReferences[0], loaded.OwnerReferences[0])
+					if mode == "adopted with other owner" {
+						assert.Equal(t, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "other-root", UID: "other-root-new"}, loaded.OwnerReferences[1])
+					} else {
+						assert.Equal(t, metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "root", UID: "root-new"}, loaded.OwnerReferences[1])
+					}
+					if mode == "replacement after conflict" {
+						assert.Equal(t, 2, patches)
+						assert.Equal(t, "replacement", string(loaded.UID))
+						assert.Equal(t, "preserved", loaded.Annotations["concurrent"])
+					} else {
+						assert.Equal(t, 1, patches)
+					}
+				}
 			} else {
 				assert.False(t, errs.IsEmpty())
 				assert.Equal(t, 1, r.Status.OwnerRefsRelinked)
 				assert.Equal(t, child.OwnerReferences, loaded.OwnerReferences, "failed Namespace ownership remains untouched")
-				if mode == "replacement" || mode == "missing UID" {
-					assert.Zero(t, patches)
-				} else {
-					assert.Equal(t, 1, patches)
-				}
+				assert.Equal(t, 1, patches)
 			}
 			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(other), other))
 			require.Len(t, other.OwnerReferences, 1)
@@ -123,7 +164,7 @@ func TestOwnerRefNamespaceRejectsNamespacedOwner(t *testing.T) {
 	state := namespaceOwnerRefState(t, child)
 	records, queue := state.Complete()
 	record := records["root-old"]
-	queue[0].OwnerReferences[0].Kind = "ConfigMap"
+	queue[0].OriginalOwnerReferences[0].Kind = "ConfigMap"
 	record.GroupKind.Kind = "ConfigMap"
 	record.Namespace = child.Name
 	records["root-old"] = record
@@ -188,12 +229,17 @@ func TestOwnerRefNamespaceCreateResponseIdentityAndRegistrationErrors(t *testing
 				}
 				warnings, errs := h.restorer.Restore(&Request{Restore: r, Backup: defaultBackup().Result(), Log: h.log, OwnerRefRelink: state, BackupReader: archive.Done()}, actions, nil)
 				records, queue := state.Complete()
-				if mode == "create response" {
+				if mode == "create response" || mode == "missing UID" {
 					require.True(t, errs.IsEmpty(), "%+v", errs)
 					require.True(t, warnings.IsEmpty(), "%+v", warnings)
 					require.Len(t, queue, 1)
-					assert.Equal(t, types.UID("created-work"), queue[0].RestoredUID)
-					assert.Equal(t, types.UID("created-work"), records[ns.UID].LiveUID)
+					if mode == "missing UID" {
+						assert.Empty(t, queue[0].RestoredUID)
+						assert.NotContains(t, records, ns.UID, "identities without live UIDs are not registered")
+					} else {
+						assert.Equal(t, types.UID("created-work"), queue[0].RestoredUID)
+						assert.Equal(t, types.UID("created-work"), records[ns.UID].LiveUID)
+					}
 				} else {
 					assert.Empty(t, queue)
 					if mode == "parent-only warning" {

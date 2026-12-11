@@ -17,6 +17,7 @@ package ownerref
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strconv"
 	"sync"
@@ -53,7 +54,7 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 		{"replication controller baseline denied", "- kind: ReplicationController", true, true},
 		{"job baseline allowed", "- group: batch\n  kind: Job", true, false},
 		{"job per-restore allowed", "- group: batch\n  kind: Job", false, false},
-		{"namespace baseline denied", "- kind: Namespace", true, true},
+		{"namespace baseline allowed", "- kind: Namespace", true, false},
 		{"namespace per-restore allowed", "- group: ''\n  kind: Namespace", false, false},
 		{"pvc baseline allowed", "- kind: PersistentVolumeClaim", true, false},
 		{"pvc delta", "- kind: PersistentVolumeClaim", false, false},
@@ -78,23 +79,25 @@ func TestScopeValidationAndSourcePrecedence(t *testing.T) {
 	}
 }
 
-func TestScopeNamespaceRequiresExplicitRestoreOptIn(t *testing.T) {
+func TestScopeNamespaceUsesCommonSelection(t *testing.T) {
 	namespace := schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}
-	s := NewScope()
-	require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}}, false))
-	assert.False(t, s.IsInScope(namespace))
-	// Merged inclusions alone cannot grant per-restore opt-in.
-	s.entries[ScopeEntry{Kind: "Namespace"}] = struct{}{}
-	s.excludedEntries = make(map[ScopeEntry]struct{})
-	assert.False(t, s.IsInScope(namespace))
-	assert.False(t, IsDeniedChildGroupKind(namespace.GroupKind()))
-	require.Error(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace\n- kind: Pod"}}, false))
-	assert.False(t, s.IsInScope(namespace), "failed validation must not enable Namespace opt-in")
-	require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace"}}, false))
-	assert.True(t, s.IsInScope(namespace))
-	require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}}, false))
-	assert.False(t, s.IsInScope(namespace), "exclusion wins over explicit opt-in")
-	assert.False(t, IsDeniedGroupKind(namespace.GroupKind()), "Namespace must remain eligible as a PVC parent")
+	for _, baseline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("baseline=%t", baseline), func(t *testing.T) {
+			s := NewScope()
+			assert.False(t, s.IsInScope(namespace))
+			assert.False(t, IsDeniedChildGroupKind(namespace.GroupKind()))
+			require.Error(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace\n- kind: Pod"}}, baseline))
+			assert.Empty(t, s.entries, "failed validation must not add any inclusions")
+			assert.False(t, s.IsInScope(namespace))
+			require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace"}}, baseline))
+			assert.True(t, s.IsInScope(namespace))
+			require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}}, false))
+			assert.False(t, s.IsInScope(namespace), "per-restore exclusions win over either inclusion source")
+			require.NoError(t, s.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{InScopeConfigKey: "- kind: Namespace"}}, baseline))
+			assert.False(t, s.IsInScope(namespace), "reapplying inclusions must not override exclusions")
+			assert.False(t, IsDeniedGroupKind(namespace.GroupKind()), "Namespace must remain eligible as a PVC parent")
+		})
+	}
 	for _, workload := range DenyListGroupKinds {
 		assert.True(t, IsDeniedChildGroupKind(workload))
 		assert.True(t, IsDeniedGroupKind(workload))
@@ -120,7 +123,7 @@ func TestLoadScopeOptionalBaselineRequiredDelta(t *testing.T) {
 	_, _, err = LoadScope(context.Background(), c, "velero", baseline.Name, ref)
 	require.Error(t, err)
 	ref.Name = delta.Name
-	baseline.Data[InScopeConfigKey] = "- kind: Namespace"
+	baseline.Data[InScopeConfigKey] = "- kind: Pod"
 	require.NoError(t, c.Update(context.Background(), baseline))
 	_, _, err = LoadScope(context.Background(), c, "velero", baseline.Name, ref)
 	require.ErrorContains(t, err, "baseline")
@@ -153,6 +156,8 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 		{name: "all combined inclusions excluded", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, delta: map[string]string{InScopeConfigKey: "- kind: PersistentVolumeClaim", OutOfScopeConfigKey: "- group: example.io\n- kind: PersistentVolumeClaim"}},
 		{name: "partial group exclusion", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, delta: map[string]string{OutOfScopeConfigKey: "- group: example.io\n  kind: Child"}, wantActive: true},
 		{name: "restore survives excluded baseline", baseline: map[string]string{InScopeConfigKey: "- group: example.io"}, delta: map[string]string{InScopeConfigKey: "- kind: Secret", OutOfScopeConfigKey: "- group: example.io"}, wantActive: true},
+		{name: "Namespace baseline selected", baseline: map[string]string{InScopeConfigKey: "- kind: Namespace"}, wantActive: true},
+		{name: "Namespace baseline excluded", baseline: map[string]string{InScopeConfigKey: "- kind: Namespace"}, delta: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}},
 		{name: "Namespace selected", delta: map[string]string{InScopeConfigKey: "- kind: Namespace"}, wantActive: true},
 		{name: "Namespace excluded", delta: map[string]string{InScopeConfigKey: "- kind: Namespace", OutOfScopeConfigKey: "- kind: Namespace"}},
 		{name: "Job baseline selected", baseline: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job"}, wantActive: true},
@@ -160,7 +165,7 @@ func TestLoadScopeConfigurationActivation(t *testing.T) {
 		{name: "Job excluded", baseline: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job"}, delta: map[string]string{OutOfScopeConfigKey: "- group: batch\n  kind: Job"}},
 		{name: "Job group excluded", delta: map[string]string{InScopeConfigKey: "- group: batch\n  kind: Job", OutOfScopeConfigKey: "- group: batch"}},
 		{name: "missing restore", missingDelta: true, expected: "load ownerRefConfigMap"},
-		{name: "invalid baseline despite exclusions", baseline: map[string]string{InScopeConfigKey: "- kind: Namespace"}, delta: map[string]string{OutOfScopeConfigKey: "- kind: Namespace"}, expected: "invalid baseline"},
+		{name: "invalid baseline despite exclusions", baseline: map[string]string{InScopeConfigKey: "- kind: Pod"}, delta: map[string]string{OutOfScopeConfigKey: "- kind: Pod"}, expected: "invalid baseline"},
 		{name: "invalid restore despite empty baseline", baseline: map[string]string{}, delta: map[string]string{InScopeConfigKey: "["}, expected: "invalid ownerRefConfigMap"},
 		{name: "denied inclusion despite exclusions", delta: map[string]string{InScopeConfigKey: "- kind: Pod", OutOfScopeConfigKey: "- kind: Pod"}, expected: "child deny list"},
 	} {
@@ -371,9 +376,9 @@ func TestLoadScopeExclusionOnlyConfigMap(t *testing.T) {
 			assert.False(t, s.IsInScope(schema.GroupVersionKind{Group: "example.io", Kind: "Child"}))
 			assert.True(t, s.IsInScope(schema.GroupVersionKind{Group: "example.io", Kind: "Sibling"}))
 			// Per-restore exclusions cannot hide invalid baseline inclusions.
-			baseline.Data[InScopeConfigKey] = "- kind: Namespace"
+			baseline.Data[InScopeConfigKey] = "- kind: Pod"
 			require.NoError(t, c.Update(t.Context(), baseline))
-			delta.Data[OutOfScopeConfigKey] = "- kind: Namespace"
+			delta.Data[OutOfScopeConfigKey] = "- kind: Pod"
 			require.NoError(t, c.Update(t.Context(), delta))
 			_, _, err = LoadScope(t.Context(), c, "velero", baselineName, ref)
 			require.ErrorContains(t, err, "baseline")

@@ -110,7 +110,7 @@ func (c *ownerRefInterceptClient) Create(ctx context.Context, obj client.Object,
 }
 
 func TestOwnerRefResolutionIdentityAndPartialOwners(t *testing.T) {
-	req := ownerref.OwnerPatchRequest{Group: "example.io", Kind: "Child", Namespace: "work", Name: "child", OwnerReferences: []metav1.OwnerReference{newOwnerRef("old", "parent"), newOwnerRef("missing", "excluded")}}
+	req := ownerref.OwnerPatchRequest{Group: "example.io", Kind: "Child", Namespace: "work", Name: "child", OriginalOwnerReferences: []metav1.OwnerReference{newOwnerRef("old", "parent"), newOwnerRef("missing", "excluded")}}
 	valid := ownerref.UIDMappingRecord{LiveUID: "new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"}, APIVersion: "example.io/v1", Name: "parent", Namespace: "work"}
 	for _, tc := range []struct {
 		name     string
@@ -223,7 +223,7 @@ func TestOwnerRefItemLoopRegistersSynchronousAdditionalParents(t *testing.T) {
 			assert.Equal(t, targetNamespace, queue[0].Namespace)
 			require.Len(t, resolveOwnerReferences(queue[0], records, &warnings), 1)
 			assert.Equal(t, types.UID("created-child"), queue[0].RestoredUID)
-			assert.Equal(t, types.UID("parent-old"), queue[0].OwnerReferences[0].UID)
+			assert.Equal(t, types.UID("parent-old"), queue[0].OriginalOwnerReferences[0].UID)
 			live, err := h.DynamicClient.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace(targetNamespace).Get(t.Context(), "child", metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Empty(t, live.GetOwnerReferences())
@@ -275,10 +275,10 @@ func TestOwnerRefExcludedChildStillSuppliesParentUID(t *testing.T) {
 	assert.Empty(t, live.GetOwnerReferences())
 }
 
-func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
-	for _, mode := range []string{"explicit", "implicit", "additional", "existing equal", "existing different", "existing different none", "existing update", "synthesized", "remapped"} {
-		for _, optIn := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/opt-in=%t", mode, optIn), func(t *testing.T) {
+func TestOwnerRefNamespacesRegistrationAndChildSelection(t *testing.T) {
+	for _, mode := range []string{"explicit", "implicit", "additional", "existing equal", "existing different", "existing different none", "existing update", "synthesized", "remapped", "no ownerReferences"} {
+		for _, source := range []string{"unselected", "baseline", "per-restore"} {
+			t.Run(fmt.Sprintf("%s/source=%s", mode, source), func(t *testing.T) {
 				h := newHarness(t)
 				h.AddItems(t, velerotest.Namespaces())
 				h.AddItems(t, velerotest.Secrets())
@@ -298,6 +298,9 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 				})
 				root := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "root", UID: "root-old"}}
 				ns := &corev1api.Namespace{TypeMeta: root.TypeMeta, ObjectMeta: metav1.ObjectMeta{Name: "work", UID: "namespace-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: root.UID}}}}
+				if mode == "no ownerReferences" {
+					ns.OwnerReferences = nil
+				}
 				child := &corev1api.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: ns.Name, UID: "child-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: ns.Name, UID: ns.UID}}}}
 				r := defaultRestore().Result()
 				targetName := ns.Name
@@ -326,8 +329,8 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 				}
 				scope := ownerref.NewScope()
 				require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Secret\n- kind: PersistentVolumeClaim"}}, false))
-				if optIn {
-					require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace"}}, false))
+				if source != "unselected" {
+					require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace"}}, source == "baseline"))
 				}
 				state := ownerref.NewState(scope)
 				archive := velerotest.NewTarWriter(t).AddItems("secrets", child)
@@ -367,7 +370,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 					}
 				}
 				wantQueue := 1
-				if optIn && !existing && mode != "synthesized" {
+				if source != "unselected" && !existing && mode != "synthesized" && len(ns.OwnerReferences) > 0 {
 					wantQueue++
 				}
 				require.Len(t, queue, wantQueue, "each created, eligible child must queue once")
@@ -376,7 +379,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 						assert.Equal(t, targetName, req.Name)
 						assert.Empty(t, req.Namespace)
 						assert.Equal(t, types.UID("created-"+targetName), req.RestoredUID)
-						assert.Equal(t, ns.OwnerReferences, req.OwnerReferences)
+						assert.Equal(t, ns.OwnerReferences, req.OriginalOwnerReferences)
 						if rootRecord, ok := records[root.UID]; ok {
 							nsWarnings := results.Result{}
 							resolved := resolveOwnerReferences(req, records, &nsWarnings)
@@ -395,7 +398,7 @@ func TestOwnerRefNamespacesRegistrationAndChildOptIn(t *testing.T) {
 						}
 						require.Len(t, resolved, 1)
 						assert.Equal(t, records[ns.UID].LiveUID, resolved[0].UID)
-						// Namespace parent eligibility is independent of Namespace child opt-in, including for PVCs.
+						// Namespace parent eligibility is independent of Namespace child selection, including for PVCs.
 						pvc := req
 						pvc.Kind = "PersistentVolumeClaim"
 						require.True(t, scope.IsInScope(schema.GroupVersionKind{Version: "v1", Kind: pvc.Kind}))
@@ -468,7 +471,7 @@ func TestOwnerRefNamespaceValidationAndPatchCounting(t *testing.T) {
 				accepted.UID = "parent-live"
 				wantRefs = append(wantRefs, accepted)
 			}
-			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: childKind, Name: child.GetName(), Namespace: child.GetNamespace(), RestoredUID: child.GetUID(), OwnerReferences: refs})
+			state.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: childKind, Name: child.GetName(), Namespace: child.GetNamespace(), RestoredUID: child.GetUID(), OriginalOwnerReferences: refs})
 			r := newOwnerRefRestore()
 			warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, r, state)
 			require.True(t, errs.IsEmpty(), "%+v", errs)

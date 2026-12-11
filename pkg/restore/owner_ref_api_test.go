@@ -72,8 +72,8 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	})
 	state.Enqueue(ownerref.OwnerPatchRequest{
 		Version: "v1", Kind: "ConfigMap", Name: child.Name, Namespace: child.Namespace,
-		RestoredUID:     child.UID,
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: parent.Name, UID: "backup-parent"}},
+		RestoredUID:             child.UID,
+		OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: parent.Name, UID: "backup-parent"}},
 	})
 	require.NoError(t, c.Create(ctx, r))
 	warnings, errs := ApplyOwnerRefRelinking(ctx, c, r, state)
@@ -105,7 +105,7 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 	namespaceState := ownerref.NewState(ownerref.NewScope())
 	namespaceState.Enqueue(ownerref.OwnerPatchRequest{
 		Version: "v1", Kind: "Namespace", Name: ns.Name, RestoredUID: ns.UID,
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: "backup-root"}},
+		OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: root.Name, UID: "backup-root"}},
 	})
 	namespaceState.Register("backup-root", ownerref.UIDMappingRecord{LiveUID: root.UID, GroupKind: schema.GroupKind{Kind: "Namespace"}, APIVersion: "v1", Name: root.Name})
 	namespacePatches := 0
@@ -160,8 +160,8 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 		jobState := ownerref.NewState(jobScope)
 		jobState.Enqueue(ownerref.OwnerPatchRequest{
 			Group: "batch", Version: "v1", Kind: "Job", Name: job.Name, Namespace: job.Namespace,
-			RestoredUID:     job.UID,
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: cronJob.Name, UID: "backup-cronjob", Controller: ptr.To(true)}},
+			RestoredUID:             job.UID,
+			OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: cronJob.Name, UID: "backup-cronjob", Controller: ptr.To(true)}},
 		})
 		jobState.Register("backup-cronjob", ownerref.UIDMappingRecord{
 			LiveUID: cronJob.UID, GroupKind: schema.GroupKind{Group: "batch", Kind: "CronJob"}, APIVersion: "batch/v1",
@@ -225,8 +225,8 @@ func TestOwnerRefAPISchemaAndOptimisticOwnerRefPatches(t *testing.T) {
 		pvcState := ownerref.NewState(pvcScope)
 		pvcState.Enqueue(ownerref.OwnerPatchRequest{
 			Version: "v1", Kind: "PersistentVolumeClaim", Name: pvc.Name, Namespace: pvc.Namespace,
-			RestoredUID:     pvc.UID,
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: "backup-pod", Controller: ptr.To(true)}},
+			RestoredUID:             pvc.UID,
+			OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: "backup-pod", Controller: ptr.To(true)}},
 		})
 		pvcState.Register("backup-pod", ownerref.UIDMappingRecord{
 			LiveUID: pod.UID, GroupKind: schema.GroupKind{Kind: "Pod"}, APIVersion: "v1",

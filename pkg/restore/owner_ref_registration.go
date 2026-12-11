@@ -28,7 +28,7 @@ import (
 )
 
 // Namespaces bypass restoreItem, including those ensured for additional items.
-// Register parent mappings and queue newly created, opted-in Namespace children.
+// Register parent mappings and queue newly created, selected Namespace children.
 // Read source metadata from the archive because getNamespace strips UID and owners.
 func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired, live *corev1api.Namespace, created bool) error {
 	key := path + "/" + desired.Name
@@ -47,9 +47,6 @@ func (ctx *restoreContext) registerOwnerRefNamespace(path string, desired, live 
 	}
 	if live == nil {
 		return fmt.Errorf("missing server namespace %s for ownerReference registration", desired.Name)
-	}
-	if created && live.UID == "" && ctx.ownerRefRelink.Scope.IsInScope(corev1api.SchemeGroupVersion.WithKind("Namespace")) {
-		return fmt.Errorf("missing created UID for namespace %s ownerReference relinking", desired.Name)
 	}
 	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
 	if err != nil {
@@ -102,6 +99,6 @@ func (ctx *restoreContext) registerOwnerRefObject(backup, live *unstructured.Uns
 	ctx.ownerRefRelink.Enqueue(ownerref.OwnerPatchRequest{
 		Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind,
 		Name: live.GetName(), Namespace: live.GetNamespace(), RestoredUID: live.GetUID(),
-		OwnerReferences: backup.GetOwnerReferences(),
+		OriginalOwnerReferences: backup.GetOwnerReferences(),
 	})
 }
