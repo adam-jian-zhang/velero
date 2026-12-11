@@ -39,7 +39,7 @@ func TestOwnerRefRelinkTimeoutFlag(t *testing.T) {
 			config.BindFlags(flags)
 			err := flags.Parse(tc.args)
 			if tc.invalid {
-				require.ErrorContains(t, err, "invalid duration")
+				require.ErrorContains(t, err, `invalid argument "invalid" for "--owner-ref-relink-timeout" flag`)
 				return
 			}
 			require.NoError(t, err)

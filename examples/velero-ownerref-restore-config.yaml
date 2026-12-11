@@ -2,7 +2,7 @@
 # Works independently of a server baseline; any baseline must be explicitly selected.
 # Select with: velero restore create <name> --from-backup <backup> --owner-ref-restore-configmap restore-ownerrefs
 # No feature flag is required. Relinking is active only with a nonempty effective selection.
-# Do not use as a server baseline: Namespace inclusion and outOfScope are per-restore only.
+# Do not use as a server baseline: outOfScope is per-restore only.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -18,8 +18,8 @@ data:
     # Owner deletion can delete the PVC and backing storage, depending on reclaim policy.
     - group: ""
       kind: PersistentVolumeClaim
-    # Opt in only when restoring Namespace ownership and its cascading deletion
-    # semantics is intended. Existing destination Namespaces are never relinked.
+    # Select Namespaces here if they are not already included in the server baseline.
+    # Owner deletion can delete the Namespace and all its contents.
     - group: ""
       kind: Namespace
   outOfScope: |

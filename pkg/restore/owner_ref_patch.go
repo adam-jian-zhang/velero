@@ -69,7 +69,7 @@ func (versions ownerRefServedVersions) contains(ref metav1.OwnerReference) bool 
 // A nonempty owner namespace must match the child, including a cluster-scoped child.
 func resolveOwnerReferences(req ownerref.OwnerPatchRequest, records map[types.UID]ownerref.UIDMappingRecord, warnings *results.Result) []metav1.OwnerReference {
 	var resolved []metav1.OwnerReference
-	for _, ref := range req.OwnerReferences {
+	for _, ref := range req.OriginalOwnerReferences {
 		record, found := records[ref.UID]
 		gv, err := schema.ParseGroupVersion(ref.APIVersion)
 		var reason string
@@ -117,8 +117,8 @@ func ApplyOwnerRefRelinking(ctx context.Context, c client.Client, restore *veler
 	for _, req := range queue {
 		// Resolve even after the API budget expires: omission-only children are
 		// warnings, whereas children with resolvable unattempted work are errors.
-		req.OwnerReferences = resolveOwnerReferences(req, records, &warnings)
-		if len(req.OwnerReferences) == 0 {
+		req.OriginalOwnerReferences = resolveOwnerReferences(req, records, &warnings)
+		if len(req.OriginalOwnerReferences) == 0 {
 			continue
 		}
 		patched := false
@@ -232,10 +232,6 @@ func mergeOwnerReferences(live, incoming []metav1.OwnerReference, warn func(stri
 // patched is true only after an acknowledged successful PATCH; skipping all
 // incoming references completes the request without a write.
 func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.OwnerPatchRequest, warnings *results.Result, versions ownerRefServedVersions) (patched bool, err error) {
-	isNamespace := req.Group == "" && req.Kind == "Namespace"
-	if isNamespace && req.RestoredUID == "" {
-		return false, fmt.Errorf("missing created UID for namespace %s ownerReference relinking", req.Name)
-	}
 	seenWarnings := make(map[string]bool)
 	warn := func(message string) {
 		if !seenWarnings[message] {
@@ -271,12 +267,9 @@ func patchOwnerReferences(ctx context.Context, c client.Client, req ownerref.Own
 		lastErr = c.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: req.Name}, obj)
 		if lastErr == nil {
 			if obj.GetUID() != req.RestoredUID {
-				if isNamespace {
-					return false, fmt.Errorf("refusing to relink replacement namespace %s: originally created UID %s, current UID %s", req.Name, req.RestoredUID, obj.GetUID())
-				}
 				warn(fmt.Sprintf("relinking replacement child: originally created UID %s, current UID %s", req.RestoredUID, obj.GetUID()))
 			}
-			refs, accepted := mergeOwnerReferences(obj.GetOwnerReferences(), req.OwnerReferences, warn, versions)
+			refs, accepted := mergeOwnerReferences(obj.GetOwnerReferences(), req.OriginalOwnerReferences, warn, versions)
 			if !accepted {
 				return false, nil
 			}

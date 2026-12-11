@@ -101,7 +101,7 @@ func TestOwnerRefJobRestoreEligibility(t *testing.T) {
 				if mode == "created" {
 					require.Len(t, queue, 1)
 					assert.Equal(t, types.UID("created-job"), queue[0].RestoredUID)
-					assert.Equal(t, backup.OwnerReferences, queue[0].OwnerReferences)
+					assert.Equal(t, backup.OwnerReferences, queue[0].OriginalOwnerReferences)
 				} else {
 					assert.Empty(t, queue)
 				}

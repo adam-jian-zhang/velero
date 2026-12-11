@@ -64,7 +64,6 @@ type ScopeEntry struct {
 type Scope struct {
 	entries         map[ScopeEntry]struct{}
 	excludedEntries map[ScopeEntry]struct{}
-	namespaceOptIn  bool
 }
 
 func NewScope() *Scope {
@@ -73,9 +72,6 @@ func NewScope() *Scope {
 
 func (s *Scope) IsInScope(gvk schema.GroupVersionKind) bool {
 	if s == nil || IsDeniedChildGroupKind(gvk.GroupKind()) {
-		return false
-	}
-	if gvk.Group == "" && gvk.Kind == "Namespace" && !s.namespaceOptIn {
 		return false
 	}
 	return !matchesScopeEntries(s.excludedEntries, gvk) && matchesScopeEntries(s.entries, gvk)
@@ -98,8 +94,7 @@ func matchesScopeEntries(entries map[ScopeEntry]struct{}, gvk schema.GroupVersio
 	return exact || group
 }
 
-// MergeConfigMap validates a source before adding any of its entries. Namespace
-// children require per-restore selection; other allowed kinds can use either source.
+// MergeConfigMap validates a source before adding any of its entries.
 // Per-restore outOfScope entries override all inclusions without affecting parent UID registration.
 func (s *Scope) MergeConfigMap(cm *corev1api.ConfigMap, baseline bool) error {
 	for key := range cm.Data {
@@ -126,15 +121,9 @@ func (s *Scope) MergeConfigMap(cm *corev1api.ConfigMap, baseline bool) error {
 		if IsDeniedChildGroupKind(gk) {
 			return fmt.Errorf("%s entry %s is forbidden by the built-in child deny list", InScopeConfigKey, gk)
 		}
-		if baseline && entry.Group == "" && entry.Kind == "Namespace" {
-			return fmt.Errorf("namespace requires explicit per-restore opt-in and cannot appear in a server baseline")
-		}
 	}
 	for _, entry := range entries {
 		s.entries[entry] = struct{}{}
-		if !baseline && entry.Group == "" && entry.Kind == "Namespace" {
-			s.namespaceOptIn = true
-		}
 	}
 	for _, entry := range exclusions {
 		s.excludedEntries[entry] = struct{}{}

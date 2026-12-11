@@ -42,8 +42,8 @@ import (
 func newOwnerRefRequest() ownerref.OwnerPatchRequest {
 	return ownerref.OwnerPatchRequest{
 		Group: "example.io", Version: "v1", Kind: "Child", Namespace: "work", Name: "child-0",
-		RestoredUID:     "child-uid",
-		OwnerReferences: []metav1.OwnerReference{newOwnerRef("parent-old", "parent")},
+		RestoredUID:             "child-uid",
+		OriginalOwnerReferences: []metav1.OwnerReference{newOwnerRef("parent-old", "parent")},
 	}
 }
 
@@ -243,9 +243,9 @@ func TestOwnerRefSinglePassSkippedControllersAndMixedReferences(t *testing.T) {
 			otherChild.SetUID("child-1-uid")
 			base := newOwnerRefRestoreClient(t, child, otherChild)
 			req := newOwnerRefRequest()
-			req.OwnerReferences[0].Controller, req.OwnerReferences[0].BlockOwnerDeletion = ptr.To(true), ptr.To(true)
+			req.OriginalOwnerReferences[0].Controller, req.OriginalOwnerReferences[0].BlockOwnerDeletion = ptr.To(true), ptr.To(true)
 			if mode != "skip all" {
-				req.OwnerReferences = append(req.OwnerReferences, newOwnerRef("other-old", "other"))
+				req.OriginalOwnerReferences = append(req.OriginalOwnerReferences, newOwnerRef("other-old", "other"))
 			}
 			otherReq := newOwnerRefRequest()
 			otherReq.Name, otherReq.RestoredUID = otherChild.GetName(), otherChild.GetUID()
@@ -315,7 +315,7 @@ func TestOwnerRefSinglePassConflictPreservesConcurrentChanges(t *testing.T) {
 		return base.Patch(ctx, obj, patch, opts...)
 	}
 	req := newOwnerRefRequest()
-	req.OwnerReferences[0].Controller = ptr.To(true)
+	req.OriginalOwnerReferences[0].Controller = ptr.To(true)
 	restore := newOwnerRefRestore()
 	warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, newOwnerRefState(req))
 	require.True(t, errs.IsEmpty(), "%+v", errs)
@@ -346,7 +346,7 @@ func TestOwnerRefSinglePassLostPatchResponse(t *testing.T) {
 		return nil
 	}}
 	req := newOwnerRefRequest()
-	req.OwnerReferences[0].Controller, req.OwnerReferences[0].BlockOwnerDeletion = ptr.To(true), ptr.To(true)
+	req.OriginalOwnerReferences[0].Controller, req.OriginalOwnerReferences[0].BlockOwnerDeletion = ptr.To(true), ptr.To(true)
 	restore := newOwnerRefRestore()
 	state := newOwnerRefState(req)
 	_, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, state)
@@ -394,7 +394,7 @@ func TestOwnerRefSinglePassFailures(t *testing.T) {
 				return tc.failure
 			}}
 			first, second := newOwnerRefRequest(), newOwnerRefRequest()
-			first.OwnerReferences[0].BlockOwnerDeletion = ptr.To(true)
+			first.OriginalOwnerReferences[0].BlockOwnerDeletion = ptr.To(true)
 			second.Name = "sibling"
 			restore := newOwnerRefRestore()
 			_, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, newOwnerRefState(first, second))
@@ -415,7 +415,7 @@ func TestOwnerRefDeadlineAccountsForUnattemptedAndOmittedChildren(t *testing.T) 
 	sibling, omission := req, req
 	sibling.Name = "unattempted"
 	omission.Name = "omitted"
-	omission.OwnerReferences = []metav1.OwnerReference{newOwnerRef("missing", "missing")}
+	omission.OriginalOwnerReferences = []metav1.OwnerReference{newOwnerRef("missing", "missing")}
 	gets, patches := 0, 0
 	c := &ownerRefInterceptClient{Client: newOwnerRefRestoreClient(t, newOwnerRefChild())}
 	c.get = func(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {

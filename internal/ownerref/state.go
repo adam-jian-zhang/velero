@@ -39,17 +39,19 @@ type UIDMappingRecord struct {
 }
 
 type OwnerPatchRequest struct {
-	Group           string
-	Version         string
-	Kind            string
-	Namespace       string // Captured from the successful child Create response.
-	Name            string
-	RestoredUID     types.UID
-	OwnerReferences []metav1.OwnerReference
+	Group                   string
+	Version                 string
+	Kind                    string
+	Namespace               string // Captured from the successful child Create response.
+	Name                    string
+	RestoredUID             types.UID
+	OriginalOwnerReferences []metav1.OwnerReference
 }
 
 // OwnerRefRelinkState holds registration state for one synchronous restore.
 // Complete transfers it to the relinking stage and rejects further registration.
+// The state belongs to a single restore-controller reconciliation; it is not
+// retained by the controller for later reconciliations or finalization.
 type OwnerRefRelinkState struct {
 	Scope    *Scope
 	mu       sync.Mutex
@@ -89,13 +91,15 @@ func (s *OwnerRefRelinkState) Enqueue(req OwnerPatchRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.complete {
-		req.OwnerReferences = CopyReferences(req.OwnerReferences)
+		req.OriginalOwnerReferences = CopyReferences(req.OriginalOwnerReferences)
 		s.queue = append(s.queue, req)
 	}
 }
 
 // Complete transfers the registered identities and queued children to the caller.
 // It is called once after synchronous restoration; subsequent calls return no work.
+// Clearing the state's references lets the map and queue become eligible for
+// garbage collection once the relinking caller finishes using them.
 func (s *OwnerRefRelinkState) Complete() (map[types.UID]UIDMappingRecord, []OwnerPatchRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
