@@ -173,6 +173,100 @@ func TestOwnerRefNamespaceRejectsNamespacedOwner(t *testing.T) {
 	assert.Contains(t, fmt.Sprint(warnings), "invalid owner scope")
 }
 
+func TestOwnerRefNamespaceManyToOneMappings(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("active=%t/existing=%t", active, existing), func(t *testing.T) {
+				h := newHarness(t)
+				h.AddItems(t, velerotest.Namespaces())
+				h.AddItems(t, velerotest.Secrets())
+				h.restorer.fileSystem = filesystem.NewFileSystem()
+				h.restorer.resourcePriorities.HighPriorities = []string{"namespaces", "secrets"}
+				source := &corev1api.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{
+					Name: "a-source", UID: "source-old", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "source-root", UID: "source-root-old"}},
+				}}
+				target := source.DeepCopy()
+				target.Name, target.UID = "z-target", "target-old"
+				target.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: "target-root", UID: "target-root-old"}}
+				require.NoError(t, h.KubeClient.Tracker().Add(&corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "work"}}))
+				if existing {
+					require.NoError(t, h.KubeClient.Tracker().Add(&corev1api.Namespace{ObjectMeta: metav1.ObjectMeta{Name: target.Name, UID: "target-live"}}))
+				}
+				gets, creates := 0, 0
+				h.KubeClient.PrependReactor("get", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
+					if action.(ktesting.GetAction).GetName() == target.Name {
+						gets++
+					}
+					return false, nil, nil
+				})
+				h.KubeClient.PrependReactor("create", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
+					ns := action.(ktesting.CreateAction).GetObject().(*corev1api.Namespace).DeepCopy()
+					creates++
+					ns.UID = "target-live"
+					return true, ns, h.KubeClient.Tracker().Create(action.GetResource(), ns, "")
+				})
+				h.DynamicClient.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+					obj := action.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+					obj.SetUID("child-live")
+					return true, obj, h.DynamicClient.Tracker().Create(action.GetResource(), obj, action.GetNamespace())
+				})
+				// No namespaced item in z-target can repair a skipped Namespace registration.
+				child := &corev1api.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{
+					Name: "child", Namespace: "work", UID: "child-old", OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "v1", Kind: "Namespace", Name: target.Name, UID: target.UID},
+						{APIVersion: "v1", Kind: "Namespace", Name: source.Name, UID: source.UID},
+					},
+				}}
+				var state *ownerref.OwnerRefRelinkState
+				if active {
+					scope := ownerref.NewScope()
+					require.NoError(t, scope.MergeConfigMap(&corev1api.ConfigMap{Data: map[string]string{"inScope": "- kind: Namespace\n- kind: Secret"}}, true))
+					state = ownerref.NewState(scope)
+				}
+				r := defaultRestore().Result()
+				r.Spec.NamespaceMapping = map[string]string{source.Name: target.Name}
+				warnings, errs := h.restorer.Restore(&Request{
+					Restore: r, Backup: defaultBackup().Result(), Log: h.log, OwnerRefRelink: state,
+					BackupReader: velerotest.NewTarWriter(t).AddItems("namespaces", source, target).AddItems("secrets", child).Done(),
+				}, nil, nil)
+				require.True(t, errs.IsEmpty(), "%+v", errs)
+				require.True(t, warnings.IsEmpty(), "%+v", warnings)
+				wantCreates := 1
+				if existing {
+					wantCreates = 0
+				}
+				assert.Equal(t, wantCreates, creates)
+				if !active {
+					assert.Equal(t, 1, gets, "dormant restores retain the target-existence cache behavior")
+					return
+				}
+				assert.Equal(t, 2, gets, "each selected source Namespace must observe the shared destination")
+				records, queue := state.Complete()
+				for _, ns := range []*corev1api.Namespace{source, target} {
+					require.Contains(t, records, ns.UID)
+					assert.Equal(t, types.UID("target-live"), records[ns.UID].LiveUID)
+				}
+				namespaceRequests := 0
+				for _, req := range queue {
+					if req.Kind == "Namespace" {
+						namespaceRequests++
+						assert.Equal(t, target.Name, req.Name)
+						assert.Equal(t, source.OwnerReferences, req.OriginalOwnerReferences, "only the creating source queues the Namespace")
+						continue
+					}
+					resolved := resolveOwnerReferences(req, records, &warnings)
+					require.Len(t, resolved, 1)
+					assert.Equal(t, target.Name, resolved[0].Name)
+					assert.Equal(t, types.UID("target-live"), resolved[0].UID)
+					assert.Contains(t, fmt.Sprint(warnings), "parent name or GroupKind changed", "renamed Namespace parents remain omissions")
+				}
+				assert.Equal(t, creates, namespaceRequests, "existing or repeatedly ensured Namespaces are never queued again")
+				require.Len(t, queue, namespaceRequests+1)
+			})
+		}
+	}
+}
+
 func TestOwnerRefNamespaceCreateResponseIdentityAndRegistrationErrors(t *testing.T) {
 	for _, additional := range []bool{false, true} {
 		for _, mode := range []string{"create response", "missing UID", "corrupt archive", "parent-only warning"} {

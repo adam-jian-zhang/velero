@@ -70,6 +70,16 @@ func DescribeRestoreInSF(
 		}
 
 		describeRestoreResultsInSF(ctx, kbClient, d, restore, insecureSkipTLSVerify, caCertFile)
+		if restore.Spec.OwnerRefConfigMap != nil || restore.Status.OwnerRefsRelinked > 0 {
+			configMap := "server baseline"
+			if restore.Spec.OwnerRefConfigMap != nil {
+				configMap = restore.Spec.OwnerRefConfigMap.Name
+			}
+			d.Describe("ownerReferenceRelinking", map[string]any{
+				"configMap":        configMap,
+				"relinkedChildren": restore.Status.OwnerRefsRelinked,
+			})
+		}
 
 		describeRestoreSpecInSF(d, restore.Spec)
 

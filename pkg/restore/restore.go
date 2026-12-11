@@ -1018,7 +1018,9 @@ func (ctx *restoreContext) processSelectedResource(
 			// it in order to ensure it exists. Try to get it from the backup tarball
 			// (in order to get any backed-up metadata), but if we don't find it there,
 			// create a blank one.
-			if namespace != "" && !existingNamespaces.Has(targetNS) {
+			// A cached target can still represent another selected source Namespace UID.
+			registerNamespace := ctx.ownerRefRelink != nil && groupResource == kuberesource.Namespaces
+			if namespace != "" && (!existingNamespaces.Has(targetNS) || registerNamespace) {
 				logger := ctx.log.WithField("namespace", namespace)
 
 				nsPath, err := archive.GetItemFilePath(ctx.restoreDir, "namespaces", "", namespace)
