@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,8 @@ import (
 	corev1api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/velero-io/velero/internal/volume"
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
@@ -1006,4 +1009,69 @@ func TestDescribeRestoreInSF(t *testing.T) {
 		out := DescribeRestoreInSF(ctx, kbClient, r, nil, false, false, "", "json")
 		require.Contains(t, out, `"phase": "New"`)
 	})
+}
+
+func TestDescribeOwnerRefRelinkingInSF(t *testing.T) {
+	for _, tc := range []struct {
+		name, configMap string
+		count           int
+	}{
+		{name: "explicit config with zero", configMap: "scope"},
+		{name: "explicit config with relinks", configMap: "scope", count: 7},
+		{name: "server baseline", count: 7},
+		{name: "legacy absent fields"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := test.NewFakeControllerRuntimeClient(t)
+			gets, lists := 0, 0
+			kbClient := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					return c.List(ctx, list, opts...)
+				},
+			})
+			restore := builder.ForRestore("velero", "restore").Result()
+			// Cancel unrelated download requests so describe needs no server or storage.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			DescribeRestoreInSF(ctx, kbClient, restore, nil, false, false, "", "json")
+			baselineGets, baselineLists := gets, lists
+			gets, lists = 0, 0
+			if tc.configMap != "" {
+				restore.Spec.OwnerRefConfigMap = &corev1api.TypedLocalObjectReference{Kind: "ConfigMap", Name: tc.configMap}
+			}
+			restore.Status.OwnerRefsRelinked = tc.count
+			out := DescribeRestoreInSF(ctx, kbClient, restore, nil, false, false, "", "json")
+			assert.Equal(t, baselineGets, gets, "relinking output adds no GETs")
+			assert.Equal(t, baselineLists, lists, "relinking output adds no LISTs")
+			var parsed struct {
+				OwnerReferenceRelinking *struct {
+					ConfigMap        string `json:"configMap"`
+					RelinkedChildren int    `json:"relinkedChildren"`
+				} `json:"ownerReferenceRelinking"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(out), &parsed), "the child count must decode as an integer")
+			plain := DescribeRestore(ctx, kbClient, restore, nil, false, false, "")
+			if tc.configMap == "" && tc.count == 0 {
+				assert.Nil(t, parsed.OwnerReferenceRelinking)
+				assert.NotContains(t, out, `"ownerReferenceRelinking"`)
+				assert.NotContains(t, plain, "OwnerReference Relinking:")
+				return
+			}
+			require.NotNil(t, parsed.OwnerReferenceRelinking)
+			wantConfigMap := tc.configMap
+			if wantConfigMap == "" {
+				wantConfigMap = "server baseline"
+			}
+			assert.Equal(t, wantConfigMap, parsed.OwnerReferenceRelinking.ConfigMap)
+			assert.Equal(t, tc.count, parsed.OwnerReferenceRelinking.RelinkedChildren)
+			assert.Contains(t, plain, "OwnerReference Relinking:")
+			assert.Contains(t, plain, wantConfigMap)
+			assert.Regexp(t, `Relinked Children:\s+`+strconv.Itoa(tc.count)+` items`, plain)
+		})
+	}
 }
