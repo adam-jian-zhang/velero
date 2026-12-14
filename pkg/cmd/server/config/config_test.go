@@ -65,3 +65,21 @@ func TestGlobalBackupVolumePoliciesConfigMapFlag(t *testing.T) {
 	require.NoError(t, flags.Parse([]string{"--global-backup-volume-policies-configmap", "global-volume-policy"}))
 	assert.Equal(t, "global-volume-policy", config.GlobalBackupVolumePoliciesConfigMap)
 }
+
+func TestOwnerRefBaselineFlag(t *testing.T) {
+	for _, name := range []string{"", "custom-ownerrefs"} {
+		t.Run("baseline="+name, func(t *testing.T) {
+			cfg := GetDefaultConfig()
+			require.Empty(t, cfg.OwnerRefConfigMap)
+			flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			cfg.BindFlags(flags)
+			args := []string{}
+			if name != "" {
+				args = append(args, "--owner-ref-configmap", name)
+			}
+			require.NoError(t, flags.Parse(args))
+			assert.Equal(t, name, cfg.OwnerRefConfigMap)
+			assert.Equal(t, ownerref.DefaultRelinkTimeout, cfg.OwnerRefRelinkTimeout)
+		})
+	}
+}

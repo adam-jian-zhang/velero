@@ -142,7 +142,7 @@ func TestOwnerRefMergeFieldPrecedence(t *testing.T) {
 	}{
 		{name: "same UID keeps live true", sameUID: true, liveController: ptr.To(true), incomingController: ptr.To(false), wantController: ptr.To(true), liveBlocking: ptr.To(true), incomingBlocking: ptr.To(false), wantBlocking: ptr.To(true)},
 		{name: "same UID keeps explicit live false", sameUID: true, liveController: ptr.To(false), incomingController: ptr.To(true), wantController: ptr.To(false), liveBlocking: ptr.To(false), incomingBlocking: ptr.To(true), wantBlocking: ptr.To(false)},
-		{name: "same UID fills unset flags", sameUID: true, incomingController: ptr.To(true), wantController: ptr.To(true), incomingBlocking: ptr.To(false), wantBlocking: ptr.To(false)},
+		{name: "same UID preserves nil flags", sameUID: true, incomingController: ptr.To(true), incomingBlocking: ptr.To(false)},
 		{name: "same UID preserves unset", sameUID: true},
 		{name: "replacement UID uses incoming flags", liveController: ptr.To(false), incomingController: ptr.To(true), wantController: ptr.To(true), liveBlocking: ptr.To(true), incomingBlocking: ptr.To(false), wantBlocking: ptr.To(false)},
 		{name: "replacement UID retains live controller", liveController: ptr.To(true), incomingController: ptr.To(false), wantController: ptr.To(true), liveBlocking: ptr.To(false), incomingBlocking: ptr.To(true), wantBlocking: ptr.To(true)},
@@ -160,19 +160,80 @@ func TestOwnerRefMergeFieldPrecedence(t *testing.T) {
 			unrelated.APIVersion = "example.io/removed"
 			originalLive, originalIncoming := live.DeepCopy(), incoming.DeepCopy()
 			versions := ownerRefServedVersions{schema.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "Parent"}: true}
-			merged, accepted := mergeOwnerReferences([]metav1.OwnerReference{unrelated, live}, []metav1.OwnerReference{incoming}, func(string) {}, versions)
-			assert.True(t, accepted)
+			merged, needsPatch := mergeOwnerReferences([]metav1.OwnerReference{unrelated, live}, []metav1.OwnerReference{incoming}, func(string) {}, versions)
+			assert.Equal(t, !tc.sameUID, needsPatch)
 			require.Len(t, merged, 2)
+			if tc.sameUID {
+				assert.Equal(t, live, merged[1])
+			}
 			assert.Equal(t, unrelated, merged[0])
 			assert.Equal(t, types.UID("parent-new"), merged[1].UID)
 			assert.Equal(t, tc.wantController, merged[1].Controller)
 			assert.Equal(t, tc.wantBlocking, merged[1].BlockOwnerDeletion)
 			assert.Equal(t, *originalLive, live)
 			assert.Equal(t, *originalIncoming, incoming)
-			remerged, accepted := mergeOwnerReferences(merged, []metav1.OwnerReference{incoming}, func(string) {}, versions)
-			assert.True(t, accepted)
+			remerged, needsPatch := mergeOwnerReferences(merged, []metav1.OwnerReference{incoming}, func(string) {}, versions)
+			assert.False(t, needsPatch)
 			assert.Equal(t, merged, remerged, "retry merge must be idempotent")
 		})
+	}
+}
+
+func TestOwnerRefSinglePassAlreadyLinkedReferences(t *testing.T) {
+	for _, liveVersion := range []string{"v2", "removed"} {
+		for _, mode := range []string{"already linked", "mixed", "duplicate"} {
+			t.Run(liveVersion+"/"+mode, func(t *testing.T) {
+				child := newOwnerRefChild()
+				live := newOwnerRef("parent-new", "parent")
+				live.APIVersion = "example.io/" + liveVersion
+				child.SetOwnerReferences([]metav1.OwnerReference{live})
+				base := newOwnerRefRestoreClient(t, child)
+				patches := 0
+				c := &ownerRefInterceptClient{Client: base, patch: func(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+					patches++
+					return base.Patch(ctx, obj, p, opts...)
+				}}
+				req := newOwnerRefRequest()
+				req.OriginalOwnerReferences[0].Controller = ptr.To(true)
+				req.OriginalOwnerReferences[0].BlockOwnerDeletion = ptr.To(true)
+				if mode == "duplicate" {
+					req.OriginalOwnerReferences = append(req.OriginalOwnerReferences, req.OriginalOwnerReferences[0])
+				}
+				if mode == "mixed" {
+					req.OriginalOwnerReferences = append(req.OriginalOwnerReferences, newOwnerRef("other-old", "other"))
+				}
+				state := newOwnerRefState(req)
+				state.Register("other-old", ownerref.UIDMappingRecord{
+					LiveUID: "other-new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"},
+					APIVersion: "example.io/v1", Name: "other", Namespace: "work",
+				})
+				// Only v2 is additionally served; "removed" is intentionally unserved.
+				state.Register("version-parent", ownerref.UIDMappingRecord{
+					LiveUID: "version-parent-new", GroupKind: schema.GroupKind{Group: "example.io", Kind: "Parent"},
+					APIVersion: "example.io/v2", Name: "version-parent", Namespace: "work",
+				})
+				restore := newOwnerRefRestore()
+				warnings, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, state)
+				require.True(t, errs.IsEmpty(), "%+v", errs)
+				if mode == "duplicate" {
+					require.Len(t, warnings.Namespaces["work"], 1)
+					assert.Contains(t, warnings.Namespaces["work"][0], "duplicate incoming ownerReference")
+				} else {
+					assert.True(t, warnings.IsEmpty(), "%+v", warnings)
+				}
+				want := []metav1.OwnerReference{live}
+				if mode == "mixed" {
+					want = append(want, newOwnerRef("other-new", "other"))
+					assert.Equal(t, 1, patches)
+					assert.Equal(t, 1, restore.Status.OwnerRefsRelinked)
+				} else {
+					assert.Zero(t, patches)
+					assert.Zero(t, restore.Status.OwnerRefsRelinked)
+				}
+				require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(child), child))
+				assert.Equal(t, want, child.GetOwnerReferences())
+			})
+		}
 	}
 }
 
@@ -180,8 +241,8 @@ func TestOwnerRefMergeSkipsLaterControllersAndDeduplicates(t *testing.T) {
 	first, second := newOwnerRef("a", "a"), newOwnerRef("b", "b")
 	first.Controller, second.Controller = ptr.To(true), ptr.To(true)
 	warnings := 0
-	merged, accepted := mergeOwnerReferences(nil, []metav1.OwnerReference{first, second, second}, func(string) { warnings++ }, nil)
-	assert.True(t, accepted)
+	merged, needsPatch := mergeOwnerReferences(nil, []metav1.OwnerReference{first, second, second}, func(string) { warnings++ }, nil)
+	assert.True(t, needsPatch)
 	require.Equal(t, []metav1.OwnerReference{first}, merged)
 	assert.Equal(t, 2, warnings)
 	assert.Equal(t, ptr.To(true), second.Controller, "skipping must not mutate incoming flags")
@@ -214,17 +275,21 @@ func TestOwnerRefMergeSkipsConflictingControllersBeforeFieldPrecedence(t *testin
 				}
 				originalLive, originalIncoming := ownerref.CopyReferences(live), ownerref.CopyReferences(refs)
 				warnings := []string{}
-				merged, accepted := mergeOwnerReferences(live, refs, func(message string) { warnings = append(warnings, message) }, nil)
-				assert.Equal(t, mixed, accepted)
+				merged, needsPatch := mergeOwnerReferences(live, refs, func(message string) { warnings = append(warnings, message) }, nil)
+				assert.Equal(t, mixed, needsPatch)
 				assert.Equal(t, want, merged)
-				require.Len(t, warnings, 1)
-				assert.Contains(t, warnings[0], "skipping incoming controlling ownerReference")
-				assert.Contains(t, warnings[0], "parent")
-				assert.Contains(t, warnings[0], "controller")
+				if mode == "matching UID" {
+					assert.Empty(t, warnings)
+				} else {
+					require.Len(t, warnings, 1)
+					assert.Contains(t, warnings[0], "skipping incoming controlling ownerReference")
+					assert.Contains(t, warnings[0], "parent")
+					assert.Contains(t, warnings[0], "controller")
+				}
 				assert.Equal(t, originalLive, live)
 				assert.Equal(t, originalIncoming, refs)
-				remerged, accepted := mergeOwnerReferences(merged, refs, func(string) {}, nil)
-				assert.Equal(t, mixed, accepted)
+				remerged, needsPatch := mergeOwnerReferences(merged, refs, func(string) {}, nil)
+				assert.False(t, needsPatch)
 				assert.Equal(t, merged, remerged, "retry merge must be idempotent")
 			})
 		}
@@ -334,7 +399,7 @@ func TestOwnerRefSinglePassConflictPreservesConcurrentChanges(t *testing.T) {
 func TestOwnerRefSinglePassLostPatchResponse(t *testing.T) {
 	child := newOwnerRefChild()
 	base := newOwnerRefRestoreClient(t, child)
-	calls := 0
+	calls, gets := 0, 0
 	c := &ownerRefInterceptClient{Client: base, patch: func(ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 		calls++
 		if err := base.Patch(ctx, obj, p, opts...); err != nil {
@@ -345,20 +410,26 @@ func TestOwnerRefSinglePassLostPatchResponse(t *testing.T) {
 		}
 		return nil
 	}}
+	c.get = func(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		gets++
+		return base.Get(ctx, key, obj, opts...)
+	}
 	req := newOwnerRefRequest()
 	req.OriginalOwnerReferences[0].Controller, req.OriginalOwnerReferences[0].BlockOwnerDeletion = ptr.To(true), ptr.To(true)
 	restore := newOwnerRefRestore()
 	state := newOwnerRefState(req)
 	_, errs := ApplyOwnerRefRelinking(t.Context(), c, restore, state)
 	require.True(t, errs.IsEmpty(), "%+v", errs)
-	assert.Equal(t, 2, calls)
-	assert.Equal(t, 1, restore.Status.OwnerRefsRelinked)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 2, gets)
+	assert.Zero(t, restore.Status.OwnerRefsRelinked)
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(child), child))
 	require.Len(t, child.GetOwnerReferences(), 1)
 	assert.Equal(t, types.UID("parent-new"), child.GetOwnerReferences()[0].UID)
 	_, errs = ApplyOwnerRefRelinking(t.Context(), c, restore, state)
 	assert.True(t, errs.IsEmpty())
-	assert.Equal(t, 2, calls, "completed in-memory state cannot replay requests")
+	assert.Equal(t, 1, calls, "completed in-memory state cannot replay requests")
+	assert.Equal(t, 2, gets, "completed in-memory state must not issue another GET")
 }
 
 func TestOwnerRefSinglePassFailures(t *testing.T) {

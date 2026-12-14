@@ -155,7 +155,7 @@ func (r *ownerRefOperationRestorer) RestoreWithResolvers(req *pkgrestore.Request
 
 func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 	for _, async := range []bool{false, true} {
-		for _, failure := range []string{"", "forbidden", "exhausted", "deadline", "unconfigured", "empty selection", "missing baseline"} {
+		for _, failure := range []string{"", "forbidden", "mixed", "exhausted", "deadline", "unconfigured", "empty selection", "missing baseline"} {
 			t.Run(fmt.Sprintf("async=%t/failure=%s", async, failure), func(t *testing.T) {
 				dormant := failure == "unconfigured" || failure == "empty selection" || failure == "missing baseline"
 				relinkFailed := !dormant && failure != ""
@@ -171,6 +171,9 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 					scope.Data = nil
 				}
 				objects := []client.Object{backup, location, restore, child}
+				if failure == "mixed" {
+					objects = append(objects, &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "successful-child", Namespace: "work", UID: "successful-live"}})
+				}
 				if failure == "unconfigured" {
 					objects = append(objects, &corev1api.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "velero-ownerref-config", Namespace: "velero"}, Data: scope.Data})
 				}
@@ -183,10 +186,13 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				patches := 0
 				api := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 					Patch: func(ctx context.Context, base client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+						if obj.GetName() == "successful-child" && obj.GetNamespace() == child.Namespace {
+							patches++
+						}
 						if obj.GetName() == child.Name && obj.GetNamespace() == child.Namespace {
 							patches++
 							switch failure {
-							case "forbidden":
+							case "forbidden", "mixed":
 								return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, child.Name, fmt.Errorf("denied"))
 							case "exhausted":
 								return apierrors.NewServiceUnavailable("busy")
@@ -246,7 +252,9 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				if failure == "deadline" {
 					relinkTimeout = 20 * time.Millisecond
 				}
+				restoreCalls := 0
 				r := NewRestoreReconciler(t.Context(), "velero", &ownerRefOperationRestorer{operations: operations, register: func(req *pkgrestore.Request) {
+					restoreCalls++
 					if dormant {
 						assert.Nil(t, req.OwnerRefRelink, "no UID map or child queue may be passed to a dormant restore")
 						return
@@ -254,6 +262,9 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 					require.NotNil(t, req.OwnerRefRelink)
 					req.OwnerRefRelink.Register("parent-backup", ownerref.UIDMappingRecord{LiveUID: "parent-live", GroupKind: schema.GroupKind{Kind: "ConfigMap"}, APIVersion: "v1", Name: "parent", Namespace: "work"})
 					req.OwnerRefRelink.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Namespace: "work", Name: child.Name, RestoredUID: child.UID, OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "parent", UID: "parent-backup"}}})
+					if failure == "mixed" {
+						req.OwnerRefRelink.Enqueue(ownerref.OwnerPatchRequest{Version: "v1", Kind: "ConfigMap", Namespace: "work", Name: "successful-child", RestoredUID: "successful-live", OriginalOwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "parent", UID: "parent-backup"}}})
+					}
 				}}, c, logger, logrus.InfoLevel, factory, getter, metrics.NewServerMetrics(), logging.FormatText, time.Hour, time.Hour, false, api, resourceTimeout, relinkTimeout, "")
 				if !dormant || failure == "empty selection" {
 					r.ownerRefConfigMap = scope.Name
@@ -276,7 +287,7 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				if dormant {
 					assert.Zero(t, patches, "dormant restores must never execute relinking PATCHes")
 				}
-				if failure == "" {
+				if failure == "" || failure == "mixed" {
 					assert.Equal(t, 1, restore.Status.OwnerRefsRelinked)
 				} else {
 					assert.Zero(t, restore.Status.OwnerRefsRelinked)
@@ -294,11 +305,17 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 					}
 					assert.Equal(t, expectedPhase, restore.Status.Phase)
 				}
+				_, err = r.Reconcile(t.Context(), key)
+				require.NoError(t, err)
+				assert.Equal(t, 1, restoreCalls, "later reconciliation must not replay synchronous restore")
+				patchesBeforeAsync := patches
+				countBeforeAsync := restore.Status.OwnerRefsRelinked
 				if async {
 					reconciler := NewRestoreOperationsReconciler(logger, "velero", c, time.Second, factory, getter, metrics.NewServerMetrics(), itemoperationmap.NewRestoreItemOperationsMap())
 					_, err := reconciler.Reconcile(t.Context(), key)
 					require.NoError(t, err)
 				}
+				assert.Equal(t, patchesBeforeAsync, patches, "async processing must not replay relinking")
 				patchesBeforeFinalization := patches
 				finalizer := NewRestoreFinalizerReconciler(logger, "velero", c, factory, getter, metrics.NewServerMetrics(), api, hook.NewMultiHookTracker(), time.Second)
 				_, err = finalizer.Reconcile(t.Context(), key)
@@ -309,6 +326,7 @@ func TestOwnerRefSingleStageResultsSurviveAsyncAndFinalization(t *testing.T) {
 				if relinkFailed {
 					expectedFinal = velerov1api.RestorePhasePartiallyFailed
 				}
+				assert.Equal(t, countBeforeAsync, loaded.Status.OwnerRefsRelinked, "completion must preserve acknowledged successful-child counts")
 				assert.Equal(t, expectedFinal, loaded.Status.Phase)
 				assert.Equal(t, expectedErrors, loaded.Status.Errors, "successful async/finalization must retain relink failures")
 				assert.Equal(t, patchesBeforeFinalization, patches, "finalization must not replay relinking")
